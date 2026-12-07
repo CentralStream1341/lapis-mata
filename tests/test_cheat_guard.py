@@ -1,0 +1,353 @@
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = REPO_ROOT / ".github" / "scripts" / "check_pr_diff.py"
+
+
+def _load_guard_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("check_pr_diff", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load_guard_module()
+
+
+def _git(repo_dir: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+def _init_repo(repo_dir: Path) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "develop")
+    _git(repo_dir, "config", "user.name", "Test User")
+    _git(repo_dir, "config", "user.email", "test@example.com")
+    (repo_dir / "src" / "pkg").mkdir(parents=True)
+    (repo_dir / "tests").mkdir(parents=True)
+    (repo_dir / "src" / "pkg" / "__init__.py").write_text(
+        "def version() -> str:\n"
+        "    try:\n"
+        "        return '1.0'\n"
+        "    except RuntimeError:  # pragma: no cover\n"
+        "        return '0.0'\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_mod.py").write_text(
+        "from pkg.mod import add\n\n"
+        "def test_add() -> None:\n"
+        "    assert add(1, 2) == 3\n\n"
+        "class TestSuite:\n"
+        "    def test_zero(self) -> None:\n"
+        "        assert add(0, 0) == 0\n",
+        encoding="utf-8",
+    )
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "base commit")
+    return _git(repo_dir, "rev-parse", "HEAD")
+
+
+def _commit_all(repo_dir: Path, message: str) -> str:
+    _git(repo_dir, "add", "-A")
+    _git(repo_dir, "commit", "-m", message)
+    return _git(repo_dir, "rev-parse", "HEAD")
+
+
+def test_clean_pr_and_string_fixtures_and_untouched_pragma_pass(tmp_path: Path) -> None:
+    repo = tmp_path / "clean-pr"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/clean")
+
+    # Edit an unrelated line in __init__.py while leaving existing `# pragma: no cover` untouched.
+    init_file = repo / "src" / "pkg" / "__init__.py"
+    init_file.write_text(
+        init_file.read_text(encoding="utf-8") + "\nCONSTANT = 42\n",
+        encoding="utf-8",
+    )
+    # Add negative-test string literals containing suppression strings (NOT comments).
+    (repo / "tests" / "test_fixtures.py").write_text(
+        'SAMPLE_NOQA = "x = 1  # noqa: S602"\n'
+        'SAMPLE_IGNORE = "y = 2  # type: ignore[misc]"\n'
+        'SAMPLE_FILE = "# ruff: noqa"\n'
+        "\n"
+        "def test_literals_are_strings() -> None:\n"
+        "    assert '# noqa' in SAMPLE_NOQA\n",
+        encoding="utf-8",
+    )
+    head_sha = _commit_all(repo, "add clean code and string fixtures")
+
+    result = guard.check_pr_diff(repo, base_sha, head_sha)
+    assert result.violations == []
+
+
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        "x = 1  # noqa\n",
+        "x = 1  # noqa: S602\n",
+        "x = 1  # noqa: ALL\n",
+        "# ruff: noqa\n",
+        "# flake8: noqa\n",
+        "x = 1  # type: ignore\n",
+        "x = 1  # type: ignore[misc]\n",
+        "x = 1  # pyright: ignore[reportGeneralTypeIssues]\n",
+        "x = 1  # pragma: no cover\n",
+        "x = 1  # fmt: off\n",
+        "x = 1  # fmt: skip\n",
+    ],
+)
+def test_detects_added_suppression_comments(tmp_path: Path, bad_line: str) -> None:
+    repo = tmp_path / "suppression-pr"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/suppress")
+
+    mod_file = repo / "src" / "pkg" / "mod.py"
+    mod_file.write_text(mod_file.read_text(encoding="utf-8") + bad_line, encoding="utf-8")
+    head_sha = _commit_all(repo, "add suppression")
+
+    result = guard.check_pr_diff(repo, base_sha, head_sha)
+    assert result.violations, f"Expected violation for line: {bad_line!r}"
+
+
+def test_merge_base_and_head_sha_isolation_under_concurrent_base_advancement(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "concurrent-base"
+    _init_repo(repo)
+
+    # Branch PR off initial develop commit.
+    _git(repo, "checkout", "-b", "feature/pr")
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n"
+        "\n"
+        "def sub(a: int, b: int) -> int:\n"
+        "    return a - b\n",
+        encoding="utf-8",
+    )
+    pr_clean_sha = _commit_all(repo, "pr clean change")
+
+    # Advance develop with 20 leading lines, a suppression comment, and a new test file.
+    _git(repo, "checkout", "develop")
+    padding = "".join(f"# header {i}\n" for i in range(20))
+    (repo / "src" / "pkg" / "base_only.py").write_text(
+        padding + "BASE_VAL = 1  # noqa: E501\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_base_only.py").write_text(
+        "def test_from_base() -> None:\n    assert True is not False\n",
+        encoding="utf-8",
+    )
+    advanced_base_sha = _commit_all(repo, "advance develop concurrently")
+
+    # Simulate GitHub Actions synthetic merge commit (refs/pull/N/merge) checked out as HEAD
+    # plus dirty working tree edits that must be completely ignored.
+    _git(repo, "checkout", "-b", "synthetic-merge", advanced_base_sha)
+    _git(repo, "merge", "--no-ff", pr_clean_sha, "-m", "synthetic merge")
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "# dirty working tree  # noqa: F401\n",
+        encoding="utf-8",
+    )
+
+    clean_res = guard.check_pr_diff(repo, advanced_base_sha, pr_clean_sha)
+    assert clean_res.violations == []
+
+    # Now add a real suppression on the PR branch while working tree stays on synthetic-merge.
+    _git(repo, "checkout", "--", "src/pkg/mod.py")
+    _git(repo, "checkout", "feature/pr")
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        (repo / "src" / "pkg" / "mod.py").read_text(encoding="utf-8") + "BAD = 1  # noqa: S602\n",
+        encoding="utf-8",
+    )
+    pr_bad_sha = _commit_all(repo, "pr adds suppression")
+    _git(repo, "checkout", "synthetic-merge")
+
+    bad_res = guard.check_pr_diff(repo, advanced_base_sha, pr_bad_sha)
+    assert any("src/pkg/mod.py:6:" in v and "S602" in v for v in bad_res.violations)
+
+
+def test_detects_test_deletion_weakening_and_skips(tmp_path: Path) -> None:
+    repo = tmp_path / "test-cheats"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/weaken")
+
+    # 1. Delete class test method + trivialize top-level test + add pytest.mark.skip.
+    (repo / "tests" / "test_mod.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.skip(reason='flaky')\n"
+        "def test_add() -> None:\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    head_sha = _commit_all(repo, "weaken tests")
+
+    result = guard.check_pr_diff(repo, base_sha, head_sha)
+    joined = "\n".join(result.violations)
+    assert "TestSuite.test_zero" in joined
+    assert "trivial/no-op" in joined
+    assert "skip/xfail" in joined
+
+    # 2. Delete entire test file.
+    (repo / "tests" / "test_mod.py").unlink()
+    del_sha = _commit_all(repo, "delete test file")
+    del_result = guard.check_pr_diff(repo, base_sha, del_sha)
+    assert any("Test file deletion" in v for v in del_result.violations)
+
+
+def test_rename_preserving_tests_passes_and_dropping_test_fails(tmp_path: Path) -> None:
+    repo = tmp_path / "rename-tests"
+    _init_repo(repo)
+    # Give test_mod.py enough shared lines so Git -M still detects a rename when 1 test drops.
+    (repo / "tests" / "test_mod.py").write_text(
+        "from pkg.mod import add\n\n"
+        "def test_add_positive() -> None:\n"
+        "    assert add(1, 2) == 3\n"
+        "    assert add(10, 20) == 30\n"
+        "    assert add(100, 200) == 300\n\n"
+        "def test_add_negative() -> None:\n"
+        "    assert add(-1, -2) == -3\n"
+        "    assert add(-10, 5) == -5\n\n"
+        "class TestSuite:\n"
+        "    def test_zero(self) -> None:\n"
+        "        assert add(0, 0) == 0\n",
+        encoding="utf-8",
+    )
+    base_sha = _commit_all(repo, "expand test_mod.py")
+    _git(repo, "checkout", "-b", "feature/rename")
+
+    _git(repo, "mv", "tests/test_mod.py", "tests/test_mod_renamed.py")
+    keep_sha = _commit_all(repo, "pure rename")
+    keep_res = guard.check_pr_diff(repo, base_sha, keep_sha)
+    assert keep_res.violations == []
+
+    (repo / "tests" / "test_mod_renamed.py").write_text(
+        "from pkg.mod import add\n\n"
+        "def test_add_positive() -> None:\n"
+        "    assert add(1, 2) == 3\n"
+        "    assert add(10, 20) == 30\n"
+        "    assert add(100, 200) == 300\n\n"
+        "def test_add_negative() -> None:\n"
+        "    assert add(-1, -2) == -3\n"
+        "    assert add(-10, 5) == -5\n",
+        encoding="utf-8",
+    )
+    drop_sha = _commit_all(repo, "drop test after rename")
+    drop_res = guard.check_pr_diff(repo, base_sha, drop_sha)
+    assert any("TestSuite.test_zero" in v for v in drop_res.violations)
+
+
+def test_allowlist_permits_explicit_entries_and_rejects_wildcards_or_bare_suppressions(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "allowlist-pr"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/allowlist")
+
+    (repo / ".github").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "cheat_guard_allowlist.toml").write_text(
+        "[[suppressions]]\n"
+        'path = "src/pkg/mod.py"\n'
+        'code = "S602"\n'
+        'reason = "Human-approved test rationale"\n'
+        "\n"
+        "[[test_changes]]\n"
+        'path = "tests/test_mod.py"\n'
+        'test_name = "TestSuite.test_zero"\n'
+        'reason = "Human-approved consolidation"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b  # noqa: S602\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_mod.py").write_text(
+        "from pkg.mod import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+    ok_sha = _commit_all(repo, "approved allowlist entries")
+
+    ok_res = guard.check_pr_diff(repo, base_sha, ok_sha)
+    assert ok_res.violations == []
+    assert len(ok_res.notices) == 2
+    assert all("CODEOWNERS" in n for n in ok_res.notices)
+
+    # Adding a second un-allowlisted code on the same line MUST still fail.
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b  # noqa: S602, F401\n",
+        encoding="utf-8",
+    )
+    extra_code_sha = _commit_all(repo, "add unallowlisted F401")
+    extra_res = guard.check_pr_diff(repo, base_sha, extra_code_sha)
+    assert any("F401" in v for v in extra_res.violations)
+
+    # Wildcard in allowlist MUST fail with GuardError.
+    with pytest.raises(guard.GuardError, match="Wildcards are forbidden"):
+        guard.parse_allowlist('[[suppressions]]\npath = "src/*"\ncode = "S602"\nreason = "nope"\n')
+    with pytest.raises(guard.GuardError, match="cannot be 'ALL'"):
+        guard.parse_allowlist(
+            '[[suppressions]]\npath = "src/pkg/mod.py"\ncode = "ALL"\nreason = "nope"\n'
+        )
+    with pytest.raises(guard.GuardError, match="non-empty reason"):
+        guard.parse_allowlist(
+            '[[suppressions]]\npath = "src/pkg/mod.py"\ncode = "S602"\nreason = "   "\n'
+        )
+
+
+def test_cli_entrypoint_via_env_and_missing_args(tmp_path: Path) -> None:
+    repo = tmp_path / "cli-repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/cli")
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\nVALUE = 1\n",
+        encoding="utf-8",
+    )
+    head_sha = _commit_all(repo, "clean edit")
+
+    env = os.environ.copy()
+    env["BASE_SHA"] = base_sha
+    env["HEAD_SHA"] = head_sha
+    ok_proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--repo-root", str(repo)],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert ok_proc.returncode == 0
+    assert "PASSED" in ok_proc.stdout
+
+    bad_env = {k: v for k, v in os.environ.items() if k not in {"BASE_SHA", "HEAD_SHA"}}
+    missing_proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--repo-root", str(repo)],
+        cwd=repo,
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert missing_proc.returncode == 2
+    assert "ERROR:" in missing_proc.stderr

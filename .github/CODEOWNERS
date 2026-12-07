@@ -1,0 +1,13 @@
+# Governance, rules, dependencies, and dev environment
+/AGENTS.md                      @CentralStream1341
+/pyproject.toml                 @CentralStream1341
+/uv.lock                        @CentralStream1341
+/.github/                       @CentralStream1341
+/.agents/                       @CentralStream1341
+/.devcontainer/                 @CentralStream1341
+
+# Architectural, security, and guard tests
+/tests/test_architecture.py     @CentralStream1341
+/tests/test_stdio_safety.py     @CentralStream1341
+/tests/test_git_guard_hook.py   @CentralStream1341
+/tests/test_cheat_guard.py      @CentralStream1341
