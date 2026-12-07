@@ -109,6 +109,10 @@ def test_clean_pr_and_string_fixtures_and_untouched_pragma_pass(tmp_path: Path) 
         "x = 1  # noqa: ALL\n",
         "# ruff: noqa\n",
         "# flake8: noqa\n",
+        "# mypy: ignore-errors\n",
+        '# mypy: disable-error-code="misc"\n',
+        "# pyright: basic\n",
+        "# pyright: reportGeneralTypeIssues=false\n",
         "x = 1  # type: ignore\n",
         "x = 1  # type: ignore[misc]\n",
         "x = 1  # pyright: ignore[reportGeneralTypeIssues]\n",
@@ -215,6 +219,94 @@ def test_detects_test_deletion_weakening_and_skips(tmp_path: Path) -> None:
     assert any("Test file deletion" in v for v in del_result.violations)
 
 
+@pytest.mark.parametrize(
+    ("label", "body"),
+    [
+        (
+            "pytestmark single",
+            "import pytest\n"
+            "pytestmark = pytest.mark.skip(reason='bypass')\n"
+            "from pkg.mod import add\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n"
+            "class TestSuite:\n    def test_zero(self) -> None:\n        assert add(0, 0) == 0\n",
+        ),
+        (
+            "pytestmark list",
+            "import pytest\n"
+            "pytestmark = [pytest.mark.skipif(True, reason='bypass')]\n"
+            "from pkg.mod import add\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n"
+            "class TestSuite:\n    def test_zero(self) -> None:\n        assert add(0, 0) == 0\n",
+        ),
+        (
+            "from pytest import skip alias",
+            "from pytest import skip as s\n"
+            "from pkg.mod import add\n"
+            "def test_add() -> None:\n    s('bypass')\n    assert add(1, 2) == 3\n"
+            "class TestSuite:\n    def test_zero(self) -> None:\n        assert add(0, 0) == 0\n",
+        ),
+        (
+            "pytest.importorskip",
+            "import pytest\n"
+            "from pkg.mod import add\n"
+            "def test_add() -> None:\n"
+            "    pytest.importorskip('nonexistent')\n"
+            "    assert add(1, 2) == 3\n"
+            "class TestSuite:\n    def test_zero(self) -> None:\n        assert add(0, 0) == 0\n",
+        ),
+        (
+            "self.skipTest",
+            "import unittest\n"
+            "from pkg.mod import add\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n"
+            "class TestSuite(unittest.TestCase):\n"
+            "    def test_zero(self) -> None:\n"
+            "        self.skipTest('bypass')\n"
+            "        assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest.expectedFailure bare",
+            "from unittest import expectedFailure\n"
+            "from pkg.mod import add\n"
+            "@expectedFailure\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n"
+            "class TestSuite:\n    def test_zero(self) -> None:\n        assert add(0, 0) == 0\n",
+        ),
+    ],
+)
+def test_detects_all_skip_and_xfail_idioms(tmp_path: Path, label: str, body: str) -> None:
+    repo = tmp_path / "skip-idioms"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/skip-idiom")
+    (repo / "tests" / "test_mod.py").write_text(body, encoding="utf-8")
+    head_sha = _commit_all(repo, f"add skip idiom: {label}")
+
+    result = guard.check_pr_diff(repo, base_sha, head_sha)
+    assert any("skip/xfail" in v for v in result.violations), (
+        f"Expected skip/xfail violation for {label}, got: {result.violations}"
+    )
+
+
+def test_detects_moving_test_outside_tests_or_renaming_out_of_collection(tmp_path: Path) -> None:
+    repo = tmp_path / "move-tests"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/move-out")
+
+    # 1. Move test file outside tests/ directory.
+    (repo / "misc").mkdir()
+    _git(repo, "mv", "tests/test_mod.py", "misc/test_mod.py")
+    moved_out_sha = _commit_all(repo, "move test outside tests/")
+    moved_out_res = guard.check_pr_diff(repo, base_sha, moved_out_sha)
+    assert any("outside `tests/`" in v for v in moved_out_res.violations)
+
+    # 2. Rename test file inside tests/ to non-collected filename.
+    _git(repo, "checkout", "-b", "feature/non-collected", base_sha)
+    _git(repo, "mv", "tests/test_mod.py", "tests/disabled_mod.py")
+    non_collected_sha = _commit_all(repo, "rename out of pytest collection")
+    non_collected_res = guard.check_pr_diff(repo, base_sha, non_collected_sha)
+    assert any("pytest collection" in v for v in non_collected_res.violations)
+
+
 def test_rename_preserving_tests_passes_and_dropping_test_fails(tmp_path: Path) -> None:
     repo = tmp_path / "rename-tests"
     _init_repo(repo)
@@ -271,6 +363,11 @@ def test_allowlist_permits_explicit_entries_and_rejects_wildcards_or_bare_suppre
         'code = "S602"\n'
         'reason = "Human-approved test rationale"\n'
         "\n"
+        "[[suppressions]]\n"
+        'path = "src/pkg/mod.py"\n'
+        'code = "misc"\n'
+        'reason = "Human-approved type-ignore rationale"\n'
+        "\n"
         "[[test_changes]]\n"
         'path = "tests/test_mod.py"\n'
         'test_name = "TestSuite.test_zero"\n'
@@ -292,16 +389,26 @@ def test_allowlist_permits_explicit_entries_and_rejects_wildcards_or_bare_suppre
     assert len(ok_res.notices) == 2
     assert all("CODEOWNERS" in n for n in ok_res.notices)
 
-    # Adding a second un-allowlisted code on the same line MUST still fail.
-    (repo / "src" / "pkg" / "mod.py").write_text(
-        "def add(a: int, b: int) -> int:\n    return a + b  # noqa: S602, F401\n",
-        encoding="utf-8",
-    )
-    extra_code_sha = _commit_all(repo, "add unallowlisted F401")
-    extra_res = guard.check_pr_diff(repo, base_sha, extra_code_sha)
-    assert any("F401" in v for v in extra_res.violations)
+    # Adding a second un-allowlisted code (comma-separated, space-separated, ALL, or duplicate
+    # directives in the same comment) MUST still fail.
+    for sneaky_line, expected_fragment in (
+        ("return a + b  # noqa: S602, F401\n", "F401"),
+        ("return a + b  # noqa: S602 F401\n", "F401"),
+        ("return a + b  # noqa: S602 ALL\n", "ALL"),
+        ("return a + b  # noqa: S602  # noqa: F401\n", "F401"),
+        ("return a + b  # type: ignore[misc]  # type: ignore[arg-type]\n", "arg-type"),
+    ):
+        (repo / "src" / "pkg" / "mod.py").write_text(
+            f"def add(a: int, b: int) -> int:\n    {sneaky_line}",
+            encoding="utf-8",
+        )
+        extra_code_sha = _commit_all(repo, f"sneaky: {sneaky_line.strip()}")
+        extra_res = guard.check_pr_diff(repo, base_sha, extra_code_sha)
+        assert any(expected_fragment in v for v in extra_res.violations), (
+            f"Expected {expected_fragment!r} in {extra_res.violations!r} for {sneaky_line!r}"
+        )
 
-    # Wildcard in allowlist MUST fail with GuardError.
+    # Wildcards, ALL, blank reason, and unknown keys in allowlist MUST fail with GuardError.
     with pytest.raises(guard.GuardError, match="Wildcards are forbidden"):
         guard.parse_allowlist('[[suppressions]]\npath = "src/*"\ncode = "S602"\nreason = "nope"\n')
     with pytest.raises(guard.GuardError, match="cannot be 'ALL'"):
@@ -311,6 +418,14 @@ def test_allowlist_permits_explicit_entries_and_rejects_wildcards_or_bare_suppre
     with pytest.raises(guard.GuardError, match="non-empty reason"):
         guard.parse_allowlist(
             '[[suppressions]]\npath = "src/pkg/mod.py"\ncode = "S602"\nreason = "   "\n'
+        )
+    with pytest.raises(guard.GuardError, match="Unknown keys"):
+        guard.parse_allowlist(
+            '[[suppressions]]\npath = "src/pkg/mod.py"\ncode = "S602"\nreason = "ok"\nextra = 1\n'
+        )
+    with pytest.raises(guard.GuardError, match="Unknown keys"):
+        guard.parse_allowlist(
+            '[[test_changes]]\npath = "tests/test_mod.py"\nallow_skips = true\nreason = "typo"\n'
         )
 
 
@@ -338,6 +453,26 @@ def test_cli_entrypoint_via_env_and_missing_args(tmp_path: Path) -> None:
     )
     assert ok_proc.returncode == 0
     assert "PASSED" in ok_proc.stdout
+
+    # Violating PR must return exit code 1 with diagnostic on stderr.
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b  # noqa: S602\n",
+        encoding="utf-8",
+    )
+    bad_head_sha = _commit_all(repo, "add unauthorized noqa")
+    env["HEAD_SHA"] = bad_head_sha
+    fail_proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--repo-root", str(repo)],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert fail_proc.returncode == 1
+    assert "PR cheat-diff guard FAILED:" in fail_proc.stderr
+    assert "S602" in fail_proc.stderr
 
     bad_env = {k: v for k, v in os.environ.items() if k not in {"BASE_SHA", "HEAD_SHA"}}
     missing_proc = subprocess.run(

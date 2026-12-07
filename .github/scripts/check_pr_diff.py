@@ -35,10 +35,10 @@ WILDCARD_CHARS: frozenset[str] = frozenset({"*", "?", "["})
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 _FILE_NOQA_RE = re.compile(r"#\s*(?:ruff|flake8)\s*:\s*noqa\b", re.IGNORECASE)
-_NOQA_RE = re.compile(
-    r"#\s*noqa\b(?:\s*:\s*([A-Za-z0-9_]+(?:\s*,\s*[A-Za-z0-9_]+)*))?",
-    re.IGNORECASE,
-)
+_MYPY_DIRECTIVE_RE = re.compile(r"#\s*mypy\s*:", re.IGNORECASE)
+_PYRIGHT_FILE_DIRECTIVE_RE = re.compile(r"#\s*pyright\s*:\s*(?!ignore\b)", re.IGNORECASE)
+_NOQA_START_RE = re.compile(r"#\s*noqa\b", re.IGNORECASE)
+_NOQA_CODE_TOKEN_RE = re.compile(r"^(?:ALL|[A-Za-z]{1,8}[0-9]{1,5})$", re.IGNORECASE)
 _TYPE_IGNORE_RE = re.compile(
     r"#\s*type\s*:\s*ignore\b(?:\s*\[\s*([A-Za-z0-9_-]+(?:\s*,\s*[A-Za-z0-9_-]+)*)\s*\])?",
     re.IGNORECASE,
@@ -50,10 +50,15 @@ _PYRIGHT_IGNORE_RE = re.compile(
 _PRAGMA_NO_COVER_RE = re.compile(r"#\s*pragma\s*:\s*no\s+cover\b", re.IGNORECASE)
 _FMT_DISABLE_RE = re.compile(r"#\s*fmt\s*:\s*(off|skip)\b", re.IGNORECASE)
 
-_SKIP_DECORATOR_ATTRS: frozenset[str] = frozenset(
-    {"skip", "skipif", "xfail", "skipIf", "skipUnless", "expectedFailure"}
+_PYTEST_MARK_SKIP_ATTRS: frozenset[str] = frozenset({"skip", "skipif", "xfail"})
+_PYTEST_CALL_SKIP_ATTRS: frozenset[str] = frozenset({"skip", "xfail", "importorskip"})
+_UNITTEST_SKIP_ATTRS: frozenset[str] = frozenset(
+    {"skip", "skipIf", "skipUnless", "expectedFailure", "SkipTest"}
 )
-_SKIP_CALL_ATTRS: frozenset[str] = frozenset({"skip", "xfail"})
+_ALLOWED_SUPPRESSION_KEYS: frozenset[str] = frozenset({"path", "code", "reason"})
+_ALLOWED_TEST_CHANGE_KEYS: frozenset[str] = frozenset(
+    {"path", "reason", "test_name", "deleted_file", "allow_skip"}
+)
 
 
 @dataclass(frozen=True)
@@ -163,6 +168,9 @@ def parse_allowlist(raw_toml: str) -> Allowlist:
     for item in raw_suppressions:
         if not isinstance(item, dict):
             raise GuardError("Each [[suppressions]] entry must be a TOML table.")
+        unknown_item_keys = set(item.keys()) - _ALLOWED_SUPPRESSION_KEYS
+        if unknown_item_keys:
+            raise GuardError(f"Unknown keys in [[suppressions]] entry: {sorted(unknown_item_keys)}")
         path = _validate_rel_path(item.get("path"), "suppressions.path")
         code = _validate_nonempty_no_wildcard(item.get("code"), "suppressions.code")
         if code.upper() == "ALL":
@@ -181,6 +189,9 @@ def parse_allowlist(raw_toml: str) -> Allowlist:
     for item in raw_test_changes:
         if not isinstance(item, dict):
             raise GuardError("Each [[test_changes]] entry must be a TOML table.")
+        unknown_item_keys = set(item.keys()) - _ALLOWED_TEST_CHANGE_KEYS
+        if unknown_item_keys:
+            raise GuardError(f"Unknown keys in [[test_changes]] entry: {sorted(unknown_item_keys)}")
         path = _validate_rel_path(item.get("path"), "test_changes.path")
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip():
@@ -280,6 +291,13 @@ def _is_test_python(rel_path: str) -> bool:
     return rel_path.endswith(".py") and rel_path.startswith("tests/")
 
 
+def _is_collected_test_file(rel_path: str) -> bool:
+    if not _is_test_python(rel_path):
+        return False
+    name = Path(rel_path).name
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
 def _find_suppression_allow(
     allowlist: Allowlist,
     path: str,
@@ -290,6 +308,71 @@ def _find_suppression_allow(
         if entry.path == path and entry.code.lower() == target_code:
             return entry
     return None
+
+
+def _extract_noqa_codes(comment: str, match_end: int) -> list[str] | None:
+    """Extract Ruff/Flake8 noqa codes (comma- and/or whitespace-separated).
+
+    Returns ``None`` if the directive is bare (no colon / no codes).
+    """
+    rest = comment[match_end:]
+    stripped = rest.lstrip()
+    if not stripped.startswith(":"):
+        return None
+    after_colon = stripped[1:]
+    # Stop before any subsequent `#` directive or `--` inline explanation separator.
+    hash_idx = after_colon.find("#")
+    if hash_idx != -1:
+        after_colon = after_colon[:hash_idx]
+    dash_idx = after_colon.find("--")
+    if dash_idx != -1:
+        after_colon = after_colon[:dash_idx]
+
+    codes: list[str] = []
+    for raw_token in re.split(r"[\s,]+", after_colon.strip()):
+        if not raw_token:
+            continue
+        if _NOQA_CODE_TOKEN_RE.match(raw_token):
+            codes.append(raw_token)
+        else:
+            break
+    return codes if codes else None
+
+
+def _validate_suppression_codes(
+    rel_path: str,
+    lineno: int,
+    label: str,
+    comment: str,
+    codes: list[str] | None,
+    allowlist: Allowlist,
+    result: CheckResult,
+) -> None:
+    if not codes:
+        result.violations.append(
+            f"{rel_path}:{lineno}: Forbidden bare `{label}` suppression without explicit "
+            f"rule/error code ({comment.strip()}); cannot be allowlisted."
+        )
+        return
+
+    for code in codes:
+        if code.upper() == "ALL":
+            result.violations.append(
+                f"{rel_path}:{lineno}: Forbidden `{label}: ALL` suppression; cannot be allowlisted."
+            )
+            continue
+        allowed = _find_suppression_allow(allowlist, rel_path, code)
+        if allowed is not None:
+            result.notices.append(
+                "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
+                f"{rel_path}:{lineno} suppression `{code}` — {allowed.reason}"
+            )
+        else:
+            result.violations.append(
+                f"{rel_path}:{lineno}: Unauthorized `{label}` suppression `{code}` "
+                f"({comment.strip()}). Obtain human approval and register it in "
+                f"{ALLOWLIST_REL_PATH}."
+            )
 
 
 def _check_suppression_comments(
@@ -321,43 +404,49 @@ def _check_suppression_comments(
                 f"{rel_path}:{lineno}: Forbidden file-level noqa directive ({comment.strip()}); "
                 "cannot be allowlisted."
             )
-            continue
+        if _MYPY_DIRECTIVE_RE.search(comment):
+            result.violations.append(
+                f"{rel_path}:{lineno}: Forbidden file-level mypy configuration directive "
+                f"({comment.strip()}); cannot be allowlisted."
+            )
+        if _PYRIGHT_FILE_DIRECTIVE_RE.search(comment):
+            result.violations.append(
+                f"{rel_path}:{lineno}: Forbidden file-level pyright configuration directive "
+                f"({comment.strip()}); cannot be allowlisted."
+            )
+
+        for match in _NOQA_START_RE.finditer(comment):
+            codes = _extract_noqa_codes(comment, match.end())
+            _validate_suppression_codes(
+                rel_path,
+                lineno,
+                "noqa",
+                comment,
+                codes,
+                allowlist,
+                result,
+            )
 
         for label, pattern in (
-            ("noqa", _NOQA_RE),
             ("type: ignore", _TYPE_IGNORE_RE),
             ("pyright: ignore", _PYRIGHT_IGNORE_RE),
         ):
-            match = pattern.search(comment)
-            if not match:
-                continue
-            codes_raw = match.group(1)
-            if not codes_raw:
-                result.violations.append(
-                    f"{rel_path}:{lineno}: Forbidden bare `{label}` suppression without explicit "
-                    f"rule/error code ({comment.strip()}); cannot be allowlisted."
+            for match in pattern.finditer(comment):
+                codes_raw = match.group(1)
+                codes = (
+                    [part.strip() for part in codes_raw.split(",") if part.strip()]
+                    if codes_raw
+                    else None
                 )
-                continue
-            codes = [part.strip() for part in codes_raw.split(",") if part.strip()]
-            for code in codes:
-                if code.upper() == "ALL":
-                    result.violations.append(
-                        f"{rel_path}:{lineno}: Forbidden `{label}: ALL` suppression; "
-                        "cannot be allowlisted."
-                    )
-                    continue
-                allowed = _find_suppression_allow(allowlist, rel_path, code)
-                if allowed is not None:
-                    result.notices.append(
-                        "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
-                        f"{rel_path}:{lineno} suppression `{code}` — {allowed.reason}"
-                    )
-                else:
-                    result.violations.append(
-                        f"{rel_path}:{lineno}: Unauthorized `{label}` suppression `{code}` "
-                        f"({comment.strip()}). Obtain human approval and register it in "
-                        f"{ALLOWLIST_REL_PATH}."
-                    )
+                _validate_suppression_codes(
+                    rel_path,
+                    lineno,
+                    label,
+                    comment,
+                    codes,
+                    allowlist,
+                    result,
+                )
 
         if _PRAGMA_NO_COVER_RE.search(comment):
             allowed = _find_suppression_allow(allowlist, rel_path, "pragma:no-cover")
@@ -373,8 +462,7 @@ def _check_suppression_comments(
                     f"{ALLOWLIST_REL_PATH}."
                 )
 
-        fmt_match = _FMT_DISABLE_RE.search(comment)
-        if fmt_match:
+        for fmt_match in _FMT_DISABLE_RE.finditer(comment):
             fmt_code = f"fmt:{fmt_match.group(1).lower()}"
             allowed = _find_suppression_allow(allowlist, rel_path, fmt_code)
             if allowed is not None:
@@ -398,18 +486,6 @@ def _dotted_name(node: ast.AST) -> list[str]:
     if isinstance(node, ast.Call):
         return _dotted_name(node.func)
     return []
-
-
-def _is_skip_decorator(decorator: ast.AST) -> bool:
-    parts = _dotted_name(decorator)
-    if not parts:
-        return False
-    tail = parts[-1]
-    if tail not in _SKIP_DECORATOR_ATTRS:
-        return False
-    if len(parts) == 1:
-        return True
-    return any(p in {"mark", "pytest", "unittest"} for p in parts[:-1])
 
 
 def _is_trivial_test_body(body: list[ast.stmt]) -> bool:
@@ -452,12 +528,90 @@ class _TestFileSummary:
     skip_count: int
 
 
+def _collect_test_imports(
+    tree: ast.AST,
+) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    module_aliases: dict[str, str] = {}
+    symbol_imports: dict[str, tuple[str, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                module_aliases[bound] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                symbol_imports[bound] = (mod, alias.name)
+    return module_aliases, symbol_imports
+
+
+def _resolve_parts(
+    parts: list[str],
+    module_aliases: dict[str, str],
+    symbol_imports: dict[str, tuple[str, str]],
+) -> list[str]:
+    if not parts:
+        return []
+    head = parts[0]
+    rest = parts[1:]
+    if head in symbol_imports:
+        mod, name = symbol_imports[head]
+        prefix = [*mod.split("."), name] if mod else [name]
+        return [*prefix, *rest]
+    if head in module_aliases:
+        return [*module_aliases[head].split("."), *rest]
+    return parts
+
+
+def _is_pytest_mark_skip_attr(
+    node: ast.Attribute,
+    module_aliases: dict[str, str],
+    symbol_imports: dict[str, tuple[str, str]],
+) -> bool:
+    if node.attr not in _PYTEST_MARK_SKIP_ATTRS:
+        return False
+    resolved = _resolve_parts(_dotted_name(node), module_aliases, symbol_imports)
+    return len(resolved) >= 2 and resolved[-2] == "mark" and resolved[-1] in _PYTEST_MARK_SKIP_ATTRS
+
+
+def _is_skip_call_target(
+    func: ast.expr,
+    module_aliases: dict[str, str],
+    symbol_imports: dict[str, tuple[str, str]],
+) -> bool:
+    if isinstance(func, ast.Attribute) and func.attr == "skipTest":
+        return True
+    resolved = _resolve_parts(_dotted_name(func), module_aliases, symbol_imports)
+    if len(resolved) < 2:
+        return False
+    if resolved[-2] == "pytest" and resolved[-1] in _PYTEST_CALL_SKIP_ATTRS:
+        return True
+    return resolved[-2] == "unittest" and resolved[-1] in _UNITTEST_SKIP_ATTRS
+
+
+def _is_bare_unittest_skip_ref(
+    node: ast.expr,
+    module_aliases: dict[str, str],
+    symbol_imports: dict[str, tuple[str, str]],
+) -> bool:
+    if isinstance(node, ast.Call):
+        return False
+    resolved = _resolve_parts(_dotted_name(node), module_aliases, symbol_imports)
+    return (
+        len(resolved) >= 2 and resolved[-2] == "unittest" and resolved[-1] in _UNITTEST_SKIP_ATTRS
+    )
+
+
 def _summarize_test_file(source: str, rel_path: str) -> _TestFileSummary:
     try:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError as exc:
         raise GuardError(f"Failed to parse {rel_path}: {exc}") from exc
 
+    module_aliases, symbol_imports = _collect_test_imports(tree)
     test_names: set[str] = set()
     trivial_tests: set[str] = set()
     skip_count = 0
@@ -467,13 +621,13 @@ def _summarize_test_file(source: str, rel_path: str) -> _TestFileSummary:
         for node in nodes:
             if isinstance(node, ast.ClassDef):
                 for dec in node.decorator_list:
-                    if _is_skip_decorator(dec):
+                    if _is_bare_unittest_skip_ref(dec, module_aliases, symbol_imports):
                         skip_count += 1
                 next_prefix = f"{class_prefix}.{node.name}" if class_prefix else node.name
                 _visit_block(node.body, next_prefix)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for dec in node.decorator_list:
-                    if _is_skip_decorator(dec):
+                    if _is_bare_unittest_skip_ref(dec, module_aliases, symbol_imports):
                         skip_count += 1
                 if node.name.startswith("test_"):
                     qual = f"{class_prefix}.{node.name}" if class_prefix else node.name
@@ -484,21 +638,17 @@ def _summarize_test_file(source: str, rel_path: str) -> _TestFileSummary:
     _visit_block(tree.body, "")
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            parts = _dotted_name(node.func)
-            if len(parts) >= 2 and parts[-2] == "pytest" and parts[-1] in _SKIP_CALL_ATTRS:
+        if isinstance(node, ast.Attribute) and _is_pytest_mark_skip_attr(
+            node, module_aliases, symbol_imports
+        ):
+            skip_count += 1
+        elif isinstance(node, ast.Call) and _is_skip_call_target(
+            node.func, module_aliases, symbol_imports
+        ):
+            skip_count += 1
+        elif isinstance(node, ast.Raise) and node.exc is not None:
+            if _is_bare_unittest_skip_ref(node.exc, module_aliases, symbol_imports):
                 skip_count += 1
-            elif len(parts) >= 2 and parts[-2] == "pytest" and parts[-1] == "param":
-                for kw in node.keywords:
-                    if kw.arg == "marks":
-                        marks_nodes = (
-                            list(kw.value.elts)
-                            if isinstance(kw.value, (ast.List, ast.Tuple))
-                            else [kw.value]
-                        )
-                        for mark_node in marks_nodes:
-                            if _is_skip_decorator(mark_node):
-                                skip_count += 1
 
     return _TestFileSummary(
         test_names=frozenset(test_names),
@@ -525,6 +675,70 @@ def _find_test_change_allow(
         if test_name is not None and entry.test_name == test_name:
             return entry
     return None
+
+
+def _check_test_file_deactivation(
+    old_path: str,
+    new_path: str | None,
+    before_summary: _TestFileSummary,
+    allowlist: Allowlist,
+    result: CheckResult,
+) -> bool:
+    """Detect deleted test files, moves outside tests/, and renames out of pytest collection.
+
+    Returns ``True`` when the old test file was effectively deactivated and handled here.
+    """
+    was_collected = _is_collected_test_file(old_path)
+    had_tests = bool(before_summary.test_names)
+
+    if new_path is None:
+        if was_collected or had_tests:
+            allowed = _find_test_change_allow(allowlist, (old_path,), deleted_file=True)
+            if allowed is not None:
+                result.notices.append(
+                    "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
+                    f"deleted test file {old_path} — {allowed.reason}"
+                )
+            else:
+                result.violations.append(
+                    f"{old_path}: Test file deletion is forbidden without human "
+                    f"approval in {ALLOWLIST_REL_PATH}."
+                )
+        return True
+
+    if not _is_test_python(new_path):
+        if was_collected or had_tests:
+            allowed = _find_test_change_allow(allowlist, (old_path,), deleted_file=True)
+            if allowed is not None:
+                result.notices.append(
+                    "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
+                    f"moved test file {old_path} -> {new_path} — {allowed.reason}"
+                )
+            else:
+                result.violations.append(
+                    f"{old_path}: Moving test file outside `tests/` (`{new_path}`) disables "
+                    f"pytest collection and is forbidden without human approval in "
+                    f"{ALLOWLIST_REL_PATH}."
+                )
+        return True
+
+    if was_collected and not _is_collected_test_file(new_path):
+        allowed = _find_test_change_allow(allowlist, (old_path, new_path), deleted_file=True)
+        if allowed is not None:
+            result.notices.append(
+                "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
+                f"renamed test file out of pytest collection {old_path} -> {new_path} "
+                f"— {allowed.reason}"
+            )
+        else:
+            result.violations.append(
+                f"{old_path}: Renaming `{old_path}` to `{new_path}` removes it from pytest "
+                "collection (`test_*.py` / `*_test.py`) and is forbidden without human "
+                f"approval in {ALLOWLIST_REL_PATH}."
+            )
+        return True
+
+    return False
 
 
 def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
@@ -567,34 +781,20 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
                 result,
             )
 
-        # 2. Test deletion / weakening checks under tests/.
-        if (
-            change.status == "D"
-            and change.old_path is not None
-            and _is_test_python(change.old_path)
-        ):
-            before_deleted_src = _git_show_optional(resolved_root, before_sha, change.old_path)
-            has_tests = False
-            if before_deleted_src is not None:
-                deleted_summary = _summarize_test_file(before_deleted_src, change.old_path)
-                has_tests = bool(deleted_summary.test_names)
-            if Path(change.old_path).name.startswith("test_") or has_tests:
-                allowed = _find_test_change_allow(
-                    allowlist,
-                    (change.old_path,),
-                    deleted_file=True,
-                )
-                if allowed is not None:
-                    result.notices.append(
-                        "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
-                        f"deleted test file {change.old_path} — {allowed.reason}"
-                    )
-                else:
-                    result.violations.append(
-                        f"{change.old_path}: Test file deletion is forbidden without human "
-                        f"approval in {ALLOWLIST_REL_PATH}."
-                    )
-            continue
+        # 2. Test deletion, move-out, non-collected rename, and weakening checks under tests/.
+        before_summary = _TestFileSummary(frozenset(), frozenset(), 0)
+        if change.old_path is not None and _is_test_python(change.old_path):
+            before_test_src = _git_show_optional(resolved_root, before_sha, change.old_path)
+            if before_test_src is not None:
+                before_summary = _summarize_test_file(before_test_src, change.old_path)
+            if _check_test_file_deactivation(
+                change.old_path,
+                change.new_path,
+                before_summary,
+                allowlist,
+                result,
+            ):
+                continue
 
         if change.new_path is not None and _is_test_python(change.new_path):
             after_test_src = _git_show_optional(resolved_root, after_sha, change.new_path)
@@ -603,19 +803,12 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
             after_summary = _summarize_test_file(after_test_src, change.new_path)
 
             if change.old_path is not None and _is_test_python(change.old_path):
-                before_test_src = _git_show_optional(resolved_root, before_sha, change.old_path)
-                before_summary = (
-                    _summarize_test_file(before_test_src, change.old_path)
-                    if before_test_src is not None
-                    else _TestFileSummary(frozenset(), frozenset(), 0)
-                )
                 candidate_paths = (
                     (change.new_path, change.old_path)
                     if change.new_path != change.old_path
                     else (change.new_path,)
                 )
             else:
-                before_summary = _TestFileSummary(frozenset(), frozenset(), 0)
                 candidate_paths = (change.new_path,)
 
             deleted_tests = sorted(before_summary.test_names - after_summary.test_names)
