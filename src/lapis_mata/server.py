@@ -1,11 +1,13 @@
 import logging
 import sys
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 
 from lapis_mata import __version__
-from lapis_mata.core import format_error
+from lapis_mata.core import format_error, redact_secrets
 from lapis_mata.core import inspect_workspace as inspect_workspace_core
+from lapis_mata.core import submit_for_review as submit_for_review_core
 
 logger = logging.getLogger("lapis_mata.server")
 
@@ -47,10 +49,42 @@ def inspect_workspace(cwd: str) -> str:
     try:
         return inspect_workspace_core(cwd)
     except Exception as exc:
-        logger.exception("Unexpected error in inspect_workspace")
+        logger.error("Unexpected error in inspect_workspace: %s", redact_secrets(str(exc)))
         return format_error(
             "Unexpected failure while inspecting workspace.",
             "Inspect server stderr logs and verify the target path.",
+            detail=str(exc),
+        )
+
+
+@mcp.tool()
+def submit_for_review(
+    cwd: str,
+    paths: list[str],
+    commit_message: str,
+    pr_title: str,
+    pr_body: str = "",
+    base_branch: str = "develop",
+    check_interface: Literal["auto", "poe", "make"] = "auto",
+    draft: bool = False,
+) -> str:
+    """Run repository checks and, on exit 0, commit, push, and create/update a GitHub PR."""
+    try:
+        return submit_for_review_core(
+            cwd=cwd,
+            paths=paths,
+            commit_message=commit_message,
+            pr_title=pr_title,
+            pr_body=pr_body,
+            base_branch=base_branch,
+            check_interface=check_interface,
+            draft=draft,
+        )
+    except Exception as exc:
+        logger.error("Unexpected error in submit_for_review: %s", redact_secrets(str(exc)))
+        return format_error(
+            "Unexpected failure while submitting changes for review.",
+            "Inspect server stderr logs and workspace state, then retry.",
             detail=str(exc),
         )
 

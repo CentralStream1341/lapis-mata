@@ -16,7 +16,7 @@ from mcp.types import TextContent
 from lapis_mata import __version__
 from lapis_mata import server as server_module
 from lapis_mata.core import MAX_OUTPUT_CHARS
-from lapis_mata.server import ensure_stderr_logging, inspect_workspace, ping
+from lapis_mata.server import ensure_stderr_logging, inspect_workspace, ping, submit_for_review
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -125,6 +125,33 @@ def test_inspect_workspace_tool_returns_error_string_on_unexpected_exception(
     assert result.startswith("ERROR:")
     assert "simulated internal error" in result
     assert "Next step:" in result
+
+
+def test_submit_for_review_tool_redacts_secrets_on_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    leaked_token = "ghs_unexpected_server_exception_secret_12345"
+
+    def _boom(**_kwargs: object) -> str:
+        raise RuntimeError(f"boom with token={leaked_token}")
+
+    monkeypatch.setattr(server_module, "submit_for_review_core", _boom)
+
+    with caplog.at_level(logging.ERROR, logger="lapis_mata.server"):
+        result = submit_for_review(
+            cwd="/tmp",
+            paths=[],
+            commit_message="msg",
+            pr_title="title",
+        )
+    assert len(result) <= MAX_OUTPUT_CHARS
+    assert result.startswith("ERROR:")
+    assert leaked_token not in result
+    assert "[REDACTED]" in result
+    assert "Next step:" in result
+    assert leaked_token not in caplog.text
+    assert "[REDACTED]" in caplog.text
 
 
 def test_mcp_cli_raw_stdout_contains_only_valid_jsonrpc_lines(tmp_path: Path) -> None:
@@ -261,7 +288,7 @@ def test_mcp_cli_stdio_handshake_tools_and_stderr_isolation(tmp_path: Path) -> N
 
                 tools_result = await session.list_tools()
                 tool_names = {tool.name for tool in tools_result.tools}
-                assert {"ping", "inspect_workspace"}.issubset(tool_names)
+                assert {"ping", "inspect_workspace", "submit_for_review"}.issubset(tool_names)
 
                 ping_result = await session.call_tool("ping", {})
                 assert not ping_result.is_error
@@ -300,6 +327,23 @@ def test_mcp_cli_stdio_handshake_tools_and_stderr_isolation(tmp_path: Path) -> N
                 assert non_git_text.startswith("ERROR:")
                 assert "not a Git working tree" in non_git_text
                 assert "Next step:" in non_git_text
+
+                # Exercise submit_for_review over real stdio transport (error path).
+                submit_err = await session.call_tool(
+                    "submit_for_review",
+                    {
+                        "cwd": str(non_git_dir),
+                        "paths": [],
+                        "commit_message": "msg",
+                        "pr_title": "title",
+                    },
+                )
+                assert not submit_err.is_error
+                submit_err_text = "\n".join(
+                    item.text for item in submit_err.content if isinstance(item, TextContent)
+                )
+                assert submit_err_text.startswith("ERROR:")
+                assert "Next step:" in submit_err_text
 
                 # Server remains healthy on stdio after real subprocess failure.
                 ping_after = await session.call_tool("ping", {})
