@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lapis-mata"
+version = "0.1.0"
+description = "Deterministic On-Loop development platform MCP server"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "mcp[cli]",
+]
+
+[project.scripts]
+lapis-mata = "lapis_mata.server:main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+    "mypy",
+    "import-linter",
+    "poethepoet",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lapis_mata"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+extend-select = ["T20"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+mypy_path = "src"
+
+[tool.importlinter]
+root_package = "lapis_mata"
+
+[tool.poe.tasks]
+dev = "npx --yes @modelcontextprotocol/inspector lapis-mata"
+lint = "ruff check src tests"
+format-check = "ruff format --check src tests"
+typecheck = "mypy src tests"
+test = "pytest"
+check = ["lint", "format-check", "typecheck", "test"]

@@ -1,0 +1,27 @@
+{
+  "name": "LapisMata DevContainer",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspaces/lapis-mata",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/lapis-mata,type=bind",
+  "remoteUser": "vscode",
+  "postCreateCommand": "uv sync --locked",
+  "forwardPorts": [6274, 6277],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "ms-python.mypy-type-checker",
+        "tamasfe.even-better-toml"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/opt/lapis-mata/.venv/bin/python",
+        "mypy-type-checker.importStrategy": "fromEnvironment",
+        "ruff.importStrategy": "fromEnvironment"
+      }
+    }
+  }
+}
