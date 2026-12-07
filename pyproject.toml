@@ -36,20 +36,38 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-extend-select = ["T20"]
+select = ["E", "F", "W", "I", "B", "UP", "T20", "PGH003", "PGH004", "RUF100", "S602"]
 
 [tool.mypy]
 python_version = "3.14"
 strict = true
 mypy_path = "src"
+enable_error_code = ["ignore-without-code"]
 
 [tool.importlinter]
 root_package = "lapis_mata"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Core must not depend on MCP SDK or server layer"
+type = "forbidden"
+source_modules = [
+    "lapis_mata.core",
+]
+forbidden_modules = [
+    "mcp",
+    "lapis_mata.server",
+]
 
 [tool.poe.tasks]
 dev = "npx --yes @modelcontextprotocol/inspector lapis-mata"
 lint = "ruff check src tests"
 format-check = "ruff format --check src tests"
 typecheck = "mypy src tests"
+arch = "lint-imports"
 test = "pytest"
-check = ["lint", "format-check", "typecheck", "test"]
+check = ["lint", "format-check", "typecheck", "arch", "test"]
+
+[tool.poe.tasks.mcp-config]
+help = "Print an Antigravity mcp_config.json snippet pointing to this environment's lapis-mata CLI"
+shell = """python -c 'import json, shutil, sys; from pathlib import Path; p = Path(sys.executable).parent / "lapis-mata"; cmd = str(p) if p.is_file() else shutil.which("lapis-mata"); (sys.stderr.write("ERROR: lapis-mata CLI not found. Run `uv sync` first.\\n"), sys.exit(1)) if not cmd else print(json.dumps({"mcpServers": {"lapis-mata": {"command": cmd}}}, indent=2))'"""
