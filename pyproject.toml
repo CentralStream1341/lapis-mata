@@ -9,7 +9,9 @@ description = "Deterministic On-Loop development platform MCP server"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "cryptography>=51.0.1",
     "mcp[cli]",
+    "pyjwt>=2.15.1",
 ]
 
 [project.scripts]
@@ -61,9 +63,9 @@ forbidden_modules = [
 
 [tool.poe.tasks]
 dev = "npx --yes @modelcontextprotocol/inspector lapis-mata"
-lint = "ruff check src tests .github/scripts"
-format-check = "ruff format --check src tests .github/scripts"
-typecheck = "mypy src tests .github/scripts"
+lint = "ruff check src tests .github/scripts .agents/scripts"
+format-check = "ruff format --check src tests .github/scripts .agents/scripts"
+typecheck = "mypy src tests .github/scripts .agents/scripts"
 arch = "lint-imports"
 test = "pytest"
 check = ["lint", "format-check", "typecheck", "arch", "test"]

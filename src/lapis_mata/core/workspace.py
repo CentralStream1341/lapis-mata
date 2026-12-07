@@ -2,50 +2,18 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
+from typing import Literal
+
+from lapis_mata.core.redaction import (
+    MAX_OUTPUT_CHARS,
+    TRUNCATION_MARKER,
+    format_error,
+    truncate_output,
+)
 
 GIT_TIMEOUT_SECONDS: float = 10.0
-MAX_OUTPUT_CHARS: int = 8_000
-TRUNCATION_MARKER: str = "\n... [truncated]"
 _MAKEFILE_CHECK_TARGET_RE = re.compile(r"^check\s*:(?!=)")
-
-
-def _truncate_output(text: str, max_chars: int = MAX_OUTPUT_CHARS) -> str:
-    if len(text) <= max_chars:
-        return text
-    if max_chars <= len(TRUNCATION_MARKER):
-        return text[: max(0, max_chars)]
-    cutoff = max_chars - len(TRUNCATION_MARKER)
-    return f"{text[:cutoff]}{TRUNCATION_MARKER}"
-
-
-def format_error(
-    message: str,
-    next_step: str,
-    *,
-    detail: str | None = None,
-    max_chars: int = MAX_OUTPUT_CHARS,
-) -> str:
-    """Format an actionable ERROR response while preserving the Next step line under max_chars."""
-    prefix = "ERROR: "
-    suffix = f"\nNext step: {next_step}"
-    cleaned_detail = detail.strip() if detail else ""
-
-    if cleaned_detail:
-        detail_label = "\nDetail: "
-        fixed_len = len(prefix) + len(detail_label) + len(suffix)
-        remaining = max(0, max_chars - fixed_len)
-        if len(message) + len(cleaned_detail) > remaining:
-            msg_budget = min(len(message), max(0, remaining // 2))
-            truncated_msg = _truncate_output(message, msg_budget)
-            detail_budget = max(0, remaining - len(truncated_msg))
-            truncated_detail = _truncate_output(cleaned_detail, detail_budget)
-            return f"{prefix}{truncated_msg}{detail_label}{truncated_detail}{suffix}"
-        return f"{prefix}{message}{detail_label}{cleaned_detail}{suffix}"
-
-    fixed_len = len(prefix) + len(suffix)
-    remaining = max(0, max_chars - fixed_len)
-    truncated_msg = _truncate_output(message, remaining)
-    return f"{prefix}{truncated_msg}{suffix}"
+CheckInterfaceChoice = Literal["auto", "poe", "make"]
 
 
 def _run_readonly_git(args: list[str], cwd: Path) -> tuple[bool, str]:
@@ -83,40 +51,68 @@ def _detect_branch(repo_dir: Path) -> str:
     return "HEAD (unborn)"
 
 
+def _has_poe_check_task(repo_dir: Path) -> tuple[bool, str | None]:
+    pyproject_path = repo_dir / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return False, None
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError:
+        return False, "pyproject.toml (unreadable or invalid UTF-8)"
+    except tomllib.TOMLDecodeError:
+        return False, "pyproject.toml (unparseable TOML)"
+
+    tool = data.get("tool")
+    poe = tool.get("poe") if isinstance(tool, dict) else None
+    tasks = poe.get("tasks") if isinstance(poe, dict) else None
+    if isinstance(tasks, dict) and "check" in tasks:
+        return True, "pyproject.toml ([tool.poe.tasks].check)"
+    return False, "pyproject.toml (no poe check task)"
+
+
+def _has_makefile_check_target(repo_dir: Path) -> tuple[bool, str | None]:
+    makefile_path = repo_dir / "Makefile"
+    if not makefile_path.is_file():
+        return False, None
+    try:
+        makefile_lines = makefile_path.read_text(encoding="utf-8").splitlines()
+    except OSError, UnicodeDecodeError:
+        return False, "Makefile (unreadable or invalid UTF-8)"
+
+    if any(_MAKEFILE_CHECK_TARGET_RE.match(line) for line in makefile_lines):
+        return True, "Makefile (check target)"
+    return False, "Makefile (no check target)"
+
+
 def _detect_check_interfaces(repo_dir: Path) -> list[str]:
     interfaces: list[str] = []
-
-    pyproject_path = repo_dir / "pyproject.toml"
-    if pyproject_path.is_file():
-        try:
-            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-        except OSError, UnicodeDecodeError:
-            interfaces.append("pyproject.toml (unreadable or invalid UTF-8)")
-        except tomllib.TOMLDecodeError:
-            interfaces.append("pyproject.toml (unparseable TOML)")
-        else:
-            tool = data.get("tool")
-            poe = tool.get("poe") if isinstance(tool, dict) else None
-            tasks = poe.get("tasks") if isinstance(poe, dict) else None
-            if isinstance(tasks, dict) and "check" in tasks:
-                interfaces.append("pyproject.toml ([tool.poe.tasks].check)")
-            else:
-                interfaces.append("pyproject.toml (no poe check task)")
-
-    makefile_path = repo_dir / "Makefile"
-    if makefile_path.is_file():
-        try:
-            makefile_lines = makefile_path.read_text(encoding="utf-8").splitlines()
-        except OSError, UnicodeDecodeError:
-            interfaces.append("Makefile (unreadable or invalid UTF-8)")
-        else:
-            has_check = any(_MAKEFILE_CHECK_TARGET_RE.match(line) for line in makefile_lines)
-            if has_check:
-                interfaces.append("Makefile (check target)")
-            else:
-                interfaces.append("Makefile (no check target)")
-
+    _, poe_desc = _has_poe_check_task(repo_dir)
+    if poe_desc is not None:
+        interfaces.append(poe_desc)
+    _, make_desc = _has_makefile_check_target(repo_dir)
+    if make_desc is not None:
+        interfaces.append(make_desc)
     return interfaces
+
+
+def resolve_check_command(
+    repo_dir: Path,
+    check_interface: CheckInterfaceChoice = "auto",
+) -> tuple[str, list[str]] | None:
+    """Resolve the fixed verification command argv for ``repo_dir`` (no arbitrary commands)."""
+    has_poe, _ = _has_poe_check_task(repo_dir)
+    has_make, _ = _has_makefile_check_target(repo_dir)
+
+    if check_interface == "poe":
+        return ("poe", ["uv", "run", "poe", "check"]) if has_poe else None
+    if check_interface == "make":
+        return ("make", ["make", "check"]) if has_make else None
+
+    if has_poe:
+        return ("poe", ["uv", "run", "poe", "check"])
+    if has_make:
+        return ("make", ["make", "check"])
+    return None
 
 
 def inspect_workspace(cwd: str) -> str:
@@ -189,4 +185,15 @@ def inspect_workspace(cwd: str) -> str:
         lines.append("Changes:")
         lines.extend(f"  {line}" for line in changed_lines)
 
-    return _truncate_output("\n".join(lines))
+    return truncate_output("\n".join(lines), MAX_OUTPUT_CHARS)
+
+
+__all__ = [
+    "CheckInterfaceChoice",
+    "GIT_TIMEOUT_SECONDS",
+    "MAX_OUTPUT_CHARS",
+    "TRUNCATION_MARKER",
+    "format_error",
+    "inspect_workspace",
+    "resolve_check_command",
+]
