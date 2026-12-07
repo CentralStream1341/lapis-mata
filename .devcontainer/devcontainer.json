@@ -6,9 +6,10 @@
   },
   "workspaceFolder": "/workspaces/lapis-mata",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/lapis-mata,type=bind",
-  "initializeCommand": "sh -c 'mkdir -p \"$HOME/.config/lapis-mata\" && chmod 700 \"$HOME/.config/lapis-mata\"'",
+  "initializeCommand": "sh -c 'mkdir -p \"$HOME/.config/lapis-mata\" \"$HOME/.local/share/lapis-mata/devcontainer-gemini\" && chmod 700 \"$HOME/.config/lapis-mata\" \"$HOME/.local/share/lapis-mata/devcontainer-gemini\"'",
   "mounts": [
-    "source=${localEnv:HOME}/.config/lapis-mata,target=/home/vscode/.config/lapis-mata,type=bind,readonly"
+    "source=${localEnv:HOME}/.config/lapis-mata,target=/home/vscode/.config/lapis-mata,type=bind,readonly",
+    "source=${localEnv:HOME}/.local/share/lapis-mata/devcontainer-gemini,target=/home/vscode/.gemini,type=bind"
   ],
   "remoteUser": "vscode",
   "postCreateCommand": "uv sync --locked",
