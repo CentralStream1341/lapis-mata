@@ -1,0 +1,19 @@
+# CODEOWNERS-protected allowlist for human-approved exceptions to the PR cheat-diff guard.
+#
+# Rules:
+# - Wildcards (*, ?, [) are forbidden in path, code, and test_name.
+# - Every entry MUST include an explicit repo-relative path and a non-empty reason.
+# - Bare `# noqa`, bare `# type: ignore`, bare `# pyright: ignore`, `# noqa: ALL`,
+#   and file-level `# ruff: noqa` / `# flake8: noqa` can NEVER be allowlisted.
+#
+# Example suppression entry:
+# [[suppressions]]
+# path = "src/lapis_mata/example.py"
+# code = "S602"
+# reason = "Human-approved exception rationale"
+#
+# Example test-change entry:
+# [[test_changes]]
+# path = "tests/test_example.py"
+# test_name = "test_obsolete_behavior"
+# reason = "Human-approved test refactor rationale"
