@@ -79,7 +79,7 @@ def test_clean_pr_and_string_fixtures_and_untouched_pragma_pass(tmp_path: Path) 
     base_sha = _init_repo(repo)
     _git(repo, "checkout", "-b", "feature/clean")
 
-    # Edit an unrelated line in __init__.py while leaving existing `# pragma: no cover` untouched.
+    # Edit an unrelated line in __init__.py while leaving the existing coverage pragma untouched.
     init_file = repo / "src" / "pkg" / "__init__.py"
     init_file.write_text(
         init_file.read_text(encoding="utf-8") + "\nCONSTANT = 42\n",
