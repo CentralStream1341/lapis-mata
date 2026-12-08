@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ## 仕様起票ルール（Phase 3: 入口の機械化）
+        ## 仕様起票ルール（入口の機械化）
         - 長文の散文は禁止し、**目的・Non-Goals・確定済みデシジョンテーブル（JSON）・未決論点（A/B案）**で構造化してください。
         - 条件分岐を含む仕様は、LapisMata MCP の `validate_decision_table` で空白・矛盾ゼロ（`Status: PASS`）を確認してから実装へ進みます。
 
@@ -27,7 +27,7 @@ body:
       placeholder: |
         - 既存 API のレスポンス形式変更は行わない
         - 外部サービス連携・メトリクス収集の追加は行わない
-        - Phase 4 機能（CI 自動レビュー等）の先回り実装は行わない
+        - 現在の PR / Issue スコープ外にある後続 Track や未着手機能の先回り実装は行わない
     validations:
       required: true
 
