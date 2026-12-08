@@ -19,6 +19,11 @@ on:
         required: false
         type: string
         default: "gemini-3.8-flash"
+      fallback_model:
+        description: "Fallback Gemini model used on retryable errors such as HTTP 503 (empty to disable)"
+        required: false
+        type: string
+        default: "gemini-3.6-flash"
       max_diff_chars:
         description: "Maximum unified diff character count sent to the review provider"
         required: false
@@ -91,6 +96,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REVIEW_TARGET_REPO_DIR: ${{ github.workspace }}/target-repo
           REVIEW_MODEL: ${{ inputs.model }}
+          REVIEW_FALLBACK_MODEL: ${{ inputs.fallback_model }}
           REVIEW_MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
           REVIEW_MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
           REVIEW_TRUSTED_AUTHORS: ${{ inputs.trusted_bot_authors }}

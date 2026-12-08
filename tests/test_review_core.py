@@ -12,8 +12,10 @@ from pathlib import Path
 import pytest
 
 from lapis_mata.core import (
+    DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_MODEL,
     MAX_GEMINI_RESPONSE_BYTES,
+    FallbackReviewProvider,
     GeminiReviewProvider,
     ReviewCommentRecord,
     ReviewFinding,
@@ -764,3 +766,81 @@ def test_codeowners_protects_review_trigger_spec_and_core_tests() -> None:
     }
     assert "/specs/" in protected
     assert "/tests/test_review_core.py" in protected
+
+
+def test_fallback_review_provider_falls_back_only_on_retryable_errors() -> None:
+    assert DEFAULT_GEMINI_FALLBACK_MODEL == "gemini-3.6-flash"
+    with pytest.raises(ValueError, match="at least one"):
+        FallbackReviewProvider([])
+
+    api_key = "AIzaSyFallbackProviderKey1234567890abcde"
+    err_503 = urllib.error.HTTPError(
+        url="https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+        code=503,
+        msg="Service Unavailable",
+        hdrs=http.client.HTTPMessage(),
+        fp=io.BytesIO(b"high demand"),
+    )
+    ok_json = json.dumps(
+        {
+            "verdict": "LGTM",
+            "summary": "フォールバックモデルでレビュー完了。",
+            "strengths": [],
+            "findings": [],
+        },
+        ensure_ascii=False,
+    )
+    primary_handler = _RecordingHandler(error=err_503)
+    fallback_handler = _RecordingHandler(response_bytes=_make_gemini_envelope(ok_json))
+
+    primary = GeminiReviewProvider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_MODEL,
+        opener=_make_offline_opener(primary_handler),
+    )
+    secondary = GeminiReviewProvider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_FALLBACK_MODEL,
+        opener=_make_offline_opener(fallback_handler),
+    )
+    composite = FallbackReviewProvider([primary, secondary])
+    assert isinstance(composite, ReviewProvider)
+    assert api_key not in repr(composite)
+
+    # 1. Retryable HTTP 503 falls back to gemini-3.6-flash and records the actual model used.
+    result = composite.review(_sample_request())
+    assert result.verdict == "LGTM"
+    assert result.model == DEFAULT_GEMINI_FALLBACK_MODEL
+    assert len(primary_handler.requests) == 1
+    assert len(fallback_handler.requests) == 1
+
+    # 2. Non-retryable HTTP 403 must NOT invoke fallback provider.
+    err_403 = urllib.error.HTTPError(
+        url="https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+        code=403,
+        msg="Forbidden",
+        hdrs=http.client.HTTPMessage(),
+        fp=io.BytesIO(b"invalid key"),
+    )
+    fatal_primary_handler = _RecordingHandler(error=err_403)
+    untouched_fallback_handler = _RecordingHandler(response_bytes=_make_gemini_envelope(ok_json))
+    fatal_composite = FallbackReviewProvider(
+        [
+            GeminiReviewProvider(
+                api_key=api_key,
+                model=DEFAULT_GEMINI_MODEL,
+                opener=_make_offline_opener(fatal_primary_handler),
+            ),
+            GeminiReviewProvider(
+                api_key=api_key,
+                model=DEFAULT_GEMINI_FALLBACK_MODEL,
+                opener=_make_offline_opener(untouched_fallback_handler),
+            ),
+        ]
+    )
+    with pytest.raises(ReviewProviderError) as exc_403:
+        fatal_composite.review(_sample_request())
+    assert exc_403.value.status_code == 403
+    assert exc_403.value.retryable is False
+    assert len(fatal_primary_handler.requests) == 1
+    assert len(untouched_fallback_handler.requests) == 0

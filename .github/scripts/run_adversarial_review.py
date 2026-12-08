@@ -45,10 +45,12 @@ from lapis_mata.core.review_policy import (
     normalize_commit_sha,
 )
 from lapis_mata.core.review_provider import (
+    DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
     DEFAULT_GEMINI_MODEL,
     MAX_GEMINI_MAX_OUTPUT_TOKENS,
     MIN_GEMINI_MAX_OUTPUT_TOKENS,
+    FallbackReviewProvider,
     GeminiReviewProvider,
     ReviewProvider,
     ReviewProviderError,
@@ -545,6 +547,29 @@ def _try_post_degraded_notice(
         return
 
 
+def _build_default_provider(
+    *,
+    api_key: str,
+    model: str,
+    fallback_model: str,
+    max_output_tokens: int,
+) -> ReviewProvider:
+    primary = GeminiReviewProvider(
+        api_key=api_key,
+        model=model,
+        max_output_tokens=max_output_tokens,
+    )
+    cleaned_fallback = fallback_model.strip()
+    if not cleaned_fallback or cleaned_fallback == primary.model_name:
+        return primary
+    secondary = GeminiReviewProvider(
+        api_key=api_key,
+        model=cleaned_fallback,
+        max_output_tokens=max_output_tokens,
+    )
+    return FallbackReviewProvider([primary, secondary])
+
+
 def run_adversarial_review(
     *,
     ctx: PullRequestContext,
@@ -553,6 +578,7 @@ def run_adversarial_review(
     comment_client: GitHubPRCommentClient | None,
     provider: ReviewProvider | None = None,
     model: str = DEFAULT_GEMINI_MODEL,
+    fallback_model: str = DEFAULT_GEMINI_FALLBACK_MODEL,
     max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS,
     max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
     trusted_authors: Sequence[str] = DEFAULT_TRUSTED_BOT_AUTHORS,
@@ -700,9 +726,10 @@ def run_adversarial_review(
         active_provider: ReviewProvider = (
             provider
             if provider is not None
-            else GeminiReviewProvider(
+            else _build_default_provider(
                 api_key=cleaned_key,
                 model=model,
+                fallback_model=fallback_model,
                 max_output_tokens=max_output_tokens,
             )
         )
@@ -881,6 +908,10 @@ def main(
     try:
         ctx = load_pull_request_event_file(Path(raw_event_path))
         model = effective_env.get("REVIEW_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+        raw_fallback_env = effective_env.get("REVIEW_FALLBACK_MODEL")
+        fallback_model = (
+            DEFAULT_GEMINI_FALLBACK_MODEL if raw_fallback_env is None else raw_fallback_env.strip()
+        )
         max_diff_chars = _parse_int_env(
             effective_env.get("REVIEW_MAX_DIFF_CHARS"),
             name="REVIEW_MAX_DIFF_CHARS",
@@ -914,6 +945,7 @@ def main(
         api_key=api_key,
         comment_client=comment_client,
         model=model,
+        fallback_model=fallback_model,
         max_diff_chars=max_diff_chars,
         max_output_tokens=max_output_tokens,
         trusted_authors=trusted_authors,

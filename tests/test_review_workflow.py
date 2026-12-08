@@ -15,7 +15,10 @@ from types import ModuleType
 import pytest
 
 from lapis_mata.core import (
+    DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_MODEL,
+    FallbackReviewProvider,
+    GeminiReviewProvider,
     ReviewCommentRecord,
     ReviewFinding,
     ReviewProviderError,
@@ -258,6 +261,9 @@ def test_reusable_adversarial_review_workflow_enforces_security_boundaries() -> 
     assert "|| 'main'" not in content
     assert 'CORE_DIR="$GITHUB_WORKSPACE/target-repo"' not in content
     assert f'default: "{DEFAULT_GEMINI_MODEL}"' in content
+    assert "fallback_model:" in content
+    assert f'default: "{DEFAULT_GEMINI_FALLBACK_MODEL}"' in content
+    assert "REVIEW_FALLBACK_MODEL: ${{ inputs.fallback_model }}" in content
 
     # Every checkout step must disable credential persistence.
     checkout_count = content.count("uses: actions/checkout@")
@@ -856,3 +862,62 @@ def test_github_pr_comment_client_fails_closed_when_comments_exceed_pagination_l
     )
     with pytest.raises(runner.RunnerError, match="pagination limit"):
         client.list_pr_comments(owner="o", repo="r", pr_number=1)
+
+
+def test_build_default_provider_wires_fallback_and_handles_disabled_or_duplicate_models(
+    tmp_path: Path,
+) -> None:
+    api_key = "AIzaSyRunnerFallbackTestKey1234567890abc"
+    with_fallback = runner._build_default_provider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_MODEL,
+        fallback_model=DEFAULT_GEMINI_FALLBACK_MODEL,
+        max_output_tokens=8192,
+    )
+    assert isinstance(with_fallback, FallbackReviewProvider)
+
+    disabled = runner._build_default_provider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_MODEL,
+        fallback_model="",
+        max_output_tokens=8192,
+    )
+    assert isinstance(disabled, GeminiReviewProvider)
+
+    same_model = runner._build_default_provider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_MODEL,
+        fallback_model=DEFAULT_GEMINI_MODEL,
+        max_output_tokens=8192,
+    )
+    assert isinstance(same_model, GeminiReviewProvider)
+
+    # Invalid fallback_model in run_adversarial_review must degrade safely (exit 0).
+    repo = tmp_path / "bad-fallback-repo"
+    base_sha = _init_sample_repo(repo)
+    _git(repo, "checkout", "-b", "feat/bad-fb")
+    (repo / "app.py").write_text("def greet() -> str:\n    return 'fb'\n", encoding="utf-8")
+    head_sha = _commit_all(repo, "fb change")
+    ctx = runner.PullRequestContext(
+        owner="CentralStream1341",
+        repo="lapis-mata",
+        pr_number=23,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        base_branch="develop",
+        head_branch="feat/bad-fb",
+        pr_title="feat: bad fb",
+        pr_body="",
+        is_fork=False,
+        is_draft=False,
+    )
+    out = runner.run_adversarial_review(
+        ctx=ctx,
+        repo_dir=repo,
+        api_key=api_key,
+        comment_client=_FakeCommentClient(),
+        fallback_model="../invalid",
+    )
+    assert out.status == "degraded"
+    assert out.exit_code == 0
+    assert api_key not in out.reason

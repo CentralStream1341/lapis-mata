@@ -7,7 +7,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from http.client import HTTPMessage
 from typing import IO, Protocol, runtime_checkable
 
@@ -26,6 +26,7 @@ from lapis_mata.core.review_prompt import build_adversarial_review_prompt
 GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com"
 GEMINI_API_HOST: str = "generativelanguage.googleapis.com"
 DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
+DEFAULT_GEMINI_FALLBACK_MODEL: str = "gemini-3.6-flash"
 DEFAULT_GEMINI_MAX_OUTPUT_TOKENS: int = 8_192
 MIN_GEMINI_MAX_OUTPUT_TOKENS: int = 256
 MAX_GEMINI_MAX_OUTPUT_TOKENS: int = 65_536
@@ -596,3 +597,36 @@ class GeminiReviewProvider:
             usage=usage,
             secrets=secrets_list,
         )
+
+
+class FallbackReviewProvider:
+    """Composite ReviewProvider that falls back to subsequent providers on retryable errors."""
+
+    def __init__(self, providers: Sequence[ReviewProvider]) -> None:
+        if not providers:
+            raise ValueError("`providers` must contain at least one ReviewProvider.")
+        self._providers: tuple[ReviewProvider, ...] = tuple(providers)
+
+    def __repr__(self) -> str:
+        models = ", ".join(p.model_name for p in self._providers)
+        return f"FallbackReviewProvider(models=[{models}])"
+
+    @property
+    def provider_name(self) -> str:
+        return self._providers[0].provider_name
+
+    @property
+    def model_name(self) -> str:
+        return self._providers[0].model_name
+
+    def review(self, request: ReviewRequest) -> ReviewResult:
+        last_error: ReviewProviderError | None = None
+        for idx, candidate in enumerate(self._providers):
+            try:
+                return candidate.review(request)
+            except ReviewProviderError as exc:
+                last_error = exc
+                if not exc.retryable or idx == len(self._providers) - 1:
+                    raise
+        assert last_error is not None
+        raise last_error
