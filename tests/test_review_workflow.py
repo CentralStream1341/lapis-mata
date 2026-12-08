@@ -15,6 +15,10 @@ from types import ModuleType
 import pytest
 
 from lapis_mata.core import (
+    DEFAULT_GEMINI_FALLBACK_MODEL,
+    DEFAULT_GEMINI_MODEL,
+    FallbackReviewProvider,
+    GeminiReviewProvider,
     ReviewCommentRecord,
     ReviewFinding,
     ReviewProviderError,
@@ -161,7 +165,7 @@ class _FakeProvider:
 
     @property
     def model_name(self) -> str:
-        return "gemini-2.5-flash"
+        return DEFAULT_GEMINI_MODEL
 
     def review(self, request: ReviewRequest) -> ReviewResult:
         self.requests.append(request)
@@ -256,6 +260,10 @@ def test_reusable_adversarial_review_workflow_enforces_security_boundaries() -> 
     assert "required: true" in content
     assert "|| 'main'" not in content
     assert 'CORE_DIR="$GITHUB_WORKSPACE/target-repo"' not in content
+    assert f'default: "{DEFAULT_GEMINI_MODEL}"' in content
+    assert "fallback_model:" in content
+    assert f'default: "{DEFAULT_GEMINI_FALLBACK_MODEL}"' in content
+    assert "REVIEW_FALLBACK_MODEL: ${{ inputs.fallback_model }}" in content
 
     # Every checkout step must disable credential persistence.
     checkout_count = content.count("uses: actions/checkout@")
@@ -436,7 +444,7 @@ def test_run_adversarial_review_appends_rounds_and_prevents_same_sha_duplicates(
     provider_r1 = _FakeProvider(
         result=ReviewResult(
             provider="gemini",
-            model="gemini-2.5-flash",
+            model=DEFAULT_GEMINI_MODEL,
             verdict="REQUEST_CHANGES",
             summary="Round 1 で要検討が 1 件あります。",
             findings=(finding,),
@@ -465,7 +473,7 @@ def test_run_adversarial_review_appends_rounds_and_prevents_same_sha_duplicates(
     provider_dup = _FakeProvider(
         result=ReviewResult(
             provider="gemini",
-            model="gemini-2.5-flash",
+            model=DEFAULT_GEMINI_MODEL,
             verdict="LGTM",
             summary="x",
         )
@@ -502,7 +510,7 @@ def test_run_adversarial_review_appends_rounds_and_prevents_same_sha_duplicates(
     provider_r2 = _FakeProvider(
         result=ReviewResult(
             provider="gemini",
-            model="gemini-2.5-flash",
+            model=DEFAULT_GEMINI_MODEL,
             verdict="LGTM",
             summary="修正確認しました。LGTM です。",
         )
@@ -785,7 +793,7 @@ def test_run_adversarial_review_degrades_on_invalid_model_and_retries_transient_
         repo_dir=repo,
         api_key=secret_key,
         comment_client=_FakeCommentClient(),
-        model="models/gemini-2.5-flash",
+        model=f"models/{DEFAULT_GEMINI_MODEL}",
     )
     assert invalid_out.status == "degraded"
     assert invalid_out.exit_code == 0
@@ -799,7 +807,7 @@ def test_run_adversarial_review_degrades_on_invalid_model_and_retries_transient_
             ReviewProviderError("HTTP 503 transient", status_code=503, retryable=True),
             ReviewResult(
                 provider="gemini",
-                model="gemini-2.5-flash",
+                model=DEFAULT_GEMINI_MODEL,
                 verdict="LGTM",
                 summary="リトライ成功。",
             ),
@@ -824,7 +832,12 @@ def test_run_adversarial_review_degrades_on_invalid_model_and_retries_transient_
     fatal_provider = _FakeProvider(
         outcomes=[
             ReviewProviderError("HTTP 403 forbidden", status_code=403, retryable=False),
-            ReviewResult(provider="gemini", model="gemini-2.5-flash", verdict="LGTM", summary="x"),
+            ReviewResult(
+                provider="gemini",
+                model=DEFAULT_GEMINI_MODEL,
+                verdict="LGTM",
+                summary="x",
+            ),
         ]
     )
     fatal_out = runner.run_adversarial_review(
@@ -854,3 +867,137 @@ def test_github_pr_comment_client_fails_closed_when_comments_exceed_pagination_l
     )
     with pytest.raises(runner.RunnerError, match="pagination limit"):
         client.list_pr_comments(owner="o", repo="r", pr_number=1)
+
+
+def test_build_default_provider_wires_fallback_and_handles_disabled_or_duplicate_models(
+    tmp_path: Path,
+) -> None:
+    api_key = "AIzaSyRunnerFallbackTestKey1234567890abc"
+    with_fallback = runner._build_default_provider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_MODEL,
+        fallback_model=DEFAULT_GEMINI_FALLBACK_MODEL,
+        max_output_tokens=8192,
+    )
+    assert isinstance(with_fallback, FallbackReviewProvider)
+
+    disabled = runner._build_default_provider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_MODEL,
+        fallback_model="",
+        max_output_tokens=8192,
+    )
+    assert isinstance(disabled, GeminiReviewProvider)
+
+    same_model = runner._build_default_provider(
+        api_key=api_key,
+        model=DEFAULT_GEMINI_MODEL,
+        fallback_model=DEFAULT_GEMINI_MODEL,
+        max_output_tokens=8192,
+    )
+    assert isinstance(same_model, GeminiReviewProvider)
+
+    # Invalid fallback_model in run_adversarial_review must degrade safely (exit 0).
+    repo = tmp_path / "bad-fallback-repo"
+    base_sha = _init_sample_repo(repo)
+    _git(repo, "checkout", "-b", "feat/bad-fb")
+    (repo / "app.py").write_text("def greet() -> str:\n    return 'fb'\n", encoding="utf-8")
+    head_sha = _commit_all(repo, "fb change")
+    ctx = runner.PullRequestContext(
+        owner="CentralStream1341",
+        repo="lapis-mata",
+        pr_number=23,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        base_branch="develop",
+        head_branch="feat/bad-fb",
+        pr_title="feat: bad fb",
+        pr_body="",
+        is_fork=False,
+        is_draft=False,
+    )
+    out = runner.run_adversarial_review(
+        ctx=ctx,
+        repo_dir=repo,
+        api_key=api_key,
+        comment_client=_FakeCommentClient(),
+        fallback_model="../invalid",
+    )
+    assert out.status == "degraded"
+    assert out.exit_code == 0
+    assert api_key not in out.reason
+
+    # Composite FallbackReviewProvider must NOT multiply retries (runs 1 outer pass, 2 total calls).
+    primary_503 = _FakeProvider(
+        error=ReviewProviderError("primary 503", status_code=503, retryable=True)
+    )
+    secondary_503 = _FakeProvider(
+        error=ReviewProviderError("secondary 503", status_code=503, retryable=True)
+    )
+    sleeps: list[float] = []
+    out_503 = runner.run_adversarial_review(
+        ctx=ctx,
+        repo_dir=repo,
+        api_key=api_key,
+        comment_client=_FakeCommentClient(),
+        provider=FallbackReviewProvider([primary_503, secondary_503]),
+        sleep_fn=sleeps.append,
+    )
+    assert out_503.status == "degraded"
+    assert len(primary_503.requests) == 1
+    assert len(secondary_503.requests) == 1
+    assert sleeps == []
+    assert "primary 503" in out_503.reason
+    assert "secondary 503" in out_503.reason
+
+
+def test_resolve_fallback_model_and_main_distinguish_unset_from_explicit_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert runner._resolve_fallback_model({}) == DEFAULT_GEMINI_FALLBACK_MODEL
+    assert runner._resolve_fallback_model({"REVIEW_FALLBACK_MODEL": ""}) == ""
+    assert runner._resolve_fallback_model({"REVIEW_FALLBACK_MODEL": "   "}) == ""
+    assert (
+        runner._resolve_fallback_model({"REVIEW_FALLBACK_MODEL": "gemini-3.5-flash-lite"})
+        == "gemini-3.5-flash-lite"
+    )
+
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps(
+            {
+                "repository": {"full_name": "CentralStream1341/lapis-mata"},
+                "pull_request": {
+                    "number": 24,
+                    "title": "empty fallback test",
+                    "body": "",
+                    "draft": False,
+                    "head": {
+                        "sha": SAMPLE_HEAD_SHA,
+                        "ref": "feat/x",
+                        "repo": {"id": 1, "full_name": "CentralStream1341/lapis-mata"},
+                    },
+                    "base": {
+                        "sha": SAMPLE_BASE_SHA,
+                        "ref": "develop",
+                        "repo": {"id": 1, "full_name": "CentralStream1341/lapis-mata"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured: list[str] = []
+
+    def _fake_run(**kwargs: object) -> object:
+        captured.append(str(kwargs["fallback_model"]))
+        return runner.ReviewRunOutcome(status="skipped", reason="missing_api_key", exit_code=0)
+
+    monkeypatch.setattr(runner, "run_adversarial_review", _fake_run)
+    rc = runner.main(
+        ["--repo-dir", str(tmp_path), "--event-path", str(event_file)],
+        env={"GITHUB_EVENT_PATH": str(event_file), "REVIEW_FALLBACK_MODEL": ""},
+    )
+    assert rc == 0
+    assert captured == [""]
