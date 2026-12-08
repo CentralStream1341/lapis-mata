@@ -33,6 +33,7 @@ FORBIDDEN_OS_FUNCS = frozenset(
 )
 FORBIDDEN_SUBPROCESS_FUNCS = frozenset({"Popen", "call", "check_call", "check_output"})
 FORBIDDEN_ASYNCIO_FUNCS = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
+FORBIDDEN_DYNAMIC_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
 SAFE_STDOUT_CONSTANTS = frozenset({"PIPE", "DEVNULL"})
 
 
@@ -88,6 +89,8 @@ class _StdioSafetyVisitor(ast.NodeVisitor):
                 self._add(node, f"Forbidden import from sys: {alias.name}")
             if module == "builtins" and alias.name == "print":
                 self._add(node, "Forbidden import of builtins.print")
+            if module == "builtins" and alias.name in FORBIDDEN_DYNAMIC_BUILTINS:
+                self._add(node, f"Forbidden import of dynamic builtin: builtins.{alias.name}")
             if module == "os" and alias.name in FORBIDDEN_OS_FUNCS:
                 self._add(node, f"Forbidden import from os: {alias.name}")
             if module == "subprocess" and alias.name in FORBIDDEN_SUBPROCESS_FUNCS:
@@ -115,6 +118,8 @@ class _StdioSafetyVisitor(ast.NodeVisitor):
                 self._add(node, f"Forbidden asyncio subprocess API: asyncio.{node.attr}")
             elif mod == "builtins" and node.attr == "print":
                 self._add(node, "Forbidden call target: builtins.print")
+            elif mod == "builtins" and node.attr in FORBIDDEN_DYNAMIC_BUILTINS:
+                self._add(node, f"Forbidden dynamic builtin: builtins.{node.attr}")
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -126,6 +131,8 @@ class _StdioSafetyVisitor(ast.NodeVisitor):
                 node,
                 "subprocess.run must be called directly, not aliased or passed as a value",
             )
+        if isinstance(node.ctx, ast.Load) and node.id in FORBIDDEN_DYNAMIC_BUILTINS:
+            self._add(node, f"Forbidden dynamic execution builtin: {node.id}")
         self.generic_visit(node)
 
     def _is_subprocess_run(self, func: ast.expr) -> bool:
@@ -426,6 +433,37 @@ def test_ast_guard_allows_compliant_subprocess_run() -> None:
             "def late_call():\n    subprocess.run(['echo'])\nimport subprocess\n",
             "subprocess.run must specify a non-None cwd keyword argument",
         ),
+        ("eval('1 + 1')\n", "Forbidden dynamic execution builtin: eval"),
+        ("exec('x = 1')\n", "Forbidden dynamic execution builtin: exec"),
+        ("compile('1', '<x>', 'eval')\n", "Forbidden dynamic execution builtin: compile"),
+        ("__import__('os')\n", "Forbidden dynamic execution builtin: __import__"),
+        ("fn = eval\nfn('1 + 1')\n", "Forbidden dynamic execution builtin: eval"),
+        ("import builtins\nbuiltins.eval('1')\n", "Forbidden dynamic builtin: builtins.eval"),
+        ("import builtins\nbuiltins.exec('x=1')\n", "Forbidden dynamic builtin: builtins.exec"),
+        (
+            "from builtins import compile as c\nc('1', '<x>', 'eval')\n",
+            "Forbidden import of dynamic builtin: builtins.compile",
+        ),
+        (
+            "from builtins import __import__ as imp\nimp('os')\n",
+            "Forbidden import of dynamic builtin: builtins.__import__",
+        ),
+        (
+            "import builtins\ngetattr(builtins, 'eval')\n",
+            "Forbidden dynamic getattr() on sensitive module: builtins",
+        ),
+        (
+            "import builtins as b\nb.eval('1')\n",
+            "Forbidden dynamic builtin: builtins.eval",
+        ),
+        (
+            "from builtins import *\n",
+            "Forbidden wildcard import from builtins",
+        ),
+        (
+            "import builtins\nfrom builtins import getattr as g\ng(builtins, 'eval')\n",
+            "Forbidden dynamic getattr() on sensitive module: builtins",
+        ),
     ],
 )
 def test_ast_guard_detects_all_bypass_patterns(bad_snippet: str, expected_rule: str) -> None:
@@ -434,3 +472,8 @@ def test_ast_guard_detects_all_bypass_patterns(bad_snippet: str, expected_rule: 
     assert any(expected_rule in v for v in violations), (
         f"Expected rule {expected_rule!r} in violations {violations!r}"
     )
+
+
+def test_ast_guard_allows_re_compile_method_call() -> None:
+    snippet = "import re\nPATTERN = re.compile(r'^[a-z]+$')\n"
+    assert find_stdio_safety_violations(snippet) == []

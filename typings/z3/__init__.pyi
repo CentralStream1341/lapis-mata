@@ -1,6 +1,8 @@
 from fractions import Fraction
 from typing import TypeIs, overload
 
+class Z3Exception(Exception): ...
+
 class Context:
     def __init__(self) -> None: ...
 
