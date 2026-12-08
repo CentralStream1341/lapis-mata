@@ -25,5 +25,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft
     uses: ./.github/workflows/reusable-adversarial-review.yml
+    with:
+      core_ref: ${{ github.event.pull_request.base.sha }}
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

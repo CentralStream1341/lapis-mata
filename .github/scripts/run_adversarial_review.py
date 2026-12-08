@@ -20,10 +20,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from http.client import HTTPMessage
 from pathlib import Path
@@ -62,8 +63,12 @@ MAX_EVENT_BYTES: int = 5 * 1024 * 1024
 MAX_API_RESPONSE_BYTES: int = 2 * 1024 * 1024
 MAX_COMMENT_PAGES: int = 10
 COMMENTS_PER_PAGE: int = 100
+DEFAULT_MAX_PROVIDER_ATTEMPTS: int = 2
+DEFAULT_RETRY_BACKOFF_SECONDS: float = 2.0
 DEFAULT_TRUSTED_BOT_AUTHORS: tuple[str, ...] = ("github-actions[bot]",)
 USER_AGENT: str = "lapis-mata-adversarial-review"
+
+_LINK_NEXT_RE = re.compile(r'<[^>]+>\s*;\s*rel="next"', re.IGNORECASE)
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -174,13 +179,13 @@ class GitHubPRCommentClient:
         self._timeout = timeout
         self._opener = opener or urllib.request.build_opener(_SafeGitHubAPIRedirectHandler())
 
-    def _request_json(
+    def _request_json_with_headers(
         self,
         method: Literal["GET", "POST"],
         path: str,
         *,
         payload: dict[str, object] | None = None,
-    ) -> object:
+    ) -> tuple[object, str]:
         url = f"{self._base_url}{path}"
         body_bytes = (
             json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
@@ -205,6 +210,8 @@ class GitHubPRCommentClient:
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
                 text = _read_bounded_body(response)
+                resp_headers = response.headers
+                link_header = str(resp_headers.get("Link", "")) if resp_headers is not None else ""
         except RunnerError:
             raise
         except urllib.error.HTTPError as exc:
@@ -240,7 +247,7 @@ class GitHubPRCommentClient:
             ) from None
 
         try:
-            return json.loads(text)
+            return json.loads(text), link_header
         except json.JSONDecodeError as exc:
             safe_msg = redact_secrets(str(exc), secrets)
             raise RunnerError(f"GitHub API returned invalid JSON: {safe_msg}") from None
@@ -261,7 +268,7 @@ class GitHubPRCommentClient:
                 f"/repos/{encoded_owner}/{encoded_repo}/issues/{pr_number}/comments"
                 f"?per_page={COMMENTS_PER_PAGE}&page={page}"
             )
-            data = self._request_json("GET", path)
+            data, link_header = self._request_json_with_headers("GET", path)
             if not isinstance(data, list):
                 raise RunnerError("Unexpected GitHub comments payload (expected JSON array).")
             for item in data:
@@ -277,8 +284,15 @@ class GitHubPRCommentClient:
                             author_login=login if isinstance(login, str) else "",
                         )
                     )
-            if len(data) < COMMENTS_PER_PAGE:
+            has_next = bool(_LINK_NEXT_RE.search(link_header))
+            if len(data) < COMMENTS_PER_PAGE and not has_next:
                 break
+            if page == MAX_COMMENT_PAGES and (has_next or len(data) >= COMMENTS_PER_PAGE):
+                raise RunnerError(
+                    f"PR comment count exceeded pagination limit "
+                    f"({MAX_COMMENT_PAGES * COMMENTS_PER_PAGE} comments); aborting to prevent "
+                    "duplicate review posting."
+                )
         return records
 
     def post_pr_comment(
@@ -292,7 +306,7 @@ class GitHubPRCommentClient:
         encoded_owner = urllib.parse.quote(owner, safe="")
         encoded_repo = urllib.parse.quote(repo, safe="")
         path = f"/repos/{encoded_owner}/{encoded_repo}/issues/{pr_number}/comments"
-        data = self._request_json("POST", path, payload={"body": body})
+        data, _ = self._request_json_with_headers("POST", path, payload={"body": body})
         if not isinstance(data, dict):
             raise RunnerError("Unexpected GitHub comment creation payload (expected JSON object).")
         html_url = data.get("html_url")
@@ -397,14 +411,23 @@ def load_pull_request_event_file(event_path: Path) -> PullRequestContext:
 
 
 def _run_git_readonly(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "--no-optional-locks", *args],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        timeout=GIT_TIMEOUT_SECONDS,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", *args],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RunnerError(
+            f"Read-only git command timed out after {GIT_TIMEOUT_SECONDS:.0f}s."
+        ) from None
+    except OSError as exc:
+        raise RunnerError(f"Failed to execute git command: {exc}") from None
 
 
 def collect_pr_git_inputs(
@@ -535,6 +558,9 @@ def run_adversarial_review(
     trusted_authors: Sequence[str] = DEFAULT_TRUSTED_BOT_AUTHORS,
     post_degraded_notice: bool = False,
     step_summary_path: Path | None = None,
+    max_provider_attempts: int = DEFAULT_MAX_PROVIDER_ATTEMPTS,
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> ReviewRunOutcome:
     """Execute one idempotent adversarial PR review round with safe degradation."""
     cleaned_key = api_key.strip()
@@ -670,33 +696,73 @@ def run_adversarial_review(
         )
         return ReviewRunOutcome(status="skipped", reason=final_decision.reason, exit_code=0)
 
-    active_provider: ReviewProvider = (
-        provider
-        if provider is not None
-        else GeminiReviewProvider(
-            api_key=cleaned_key,
-            model=model,
-            max_output_tokens=max_output_tokens,
-        )
-    )
-    request = ReviewRequest(
-        pr_number=ctx.pr_number,
-        head_sha=ctx.head_sha,
-        base_branch=ctx.base_branch,
-        head_branch=ctx.head_branch,
-        pr_title=ctx.pr_title,
-        pr_body=ctx.pr_body,
-        diff=diff_text,
-        changed_files=changed_files,
-        round_number=round_number,
-        agents_md=trusted_agents_md,
-        max_diff_chars=max_diff_chars,
-    )
-
     try:
-        result = active_provider.review(request)
-    except ReviewProviderError as exc:
+        active_provider: ReviewProvider = (
+            provider
+            if provider is not None
+            else GeminiReviewProvider(
+                api_key=cleaned_key,
+                model=model,
+                max_output_tokens=max_output_tokens,
+            )
+        )
+        request = ReviewRequest(
+            pr_number=ctx.pr_number,
+            head_sha=ctx.head_sha,
+            base_branch=ctx.base_branch,
+            head_branch=ctx.head_branch,
+            pr_title=ctx.pr_title,
+            pr_body=ctx.pr_body,
+            diff=diff_text,
+            changed_files=changed_files,
+            round_number=round_number,
+            agents_md=trusted_agents_md,
+            max_diff_chars=max_diff_chars,
+        )
+    except ValueError as exc:
         safe_reason = redact_secrets(str(exc), secrets_list)
+        _try_post_degraded_notice(
+            comment_client=comment_client,
+            ctx=ctx,
+            reason=safe_reason,
+            round_number=round_number,
+            secrets=secrets_list,
+            post_degraded_notice=post_degraded_notice,
+        )
+        _write_step_summary(
+            step_summary_path,
+            [
+                "### LapisMata Adversarial Review: Degraded (Invalid Configuration)",
+                f"- Commit: `{ctx.head_sha[:7]}`",
+                f"- Reason: {safe_reason}",
+            ],
+            secrets_list,
+        )
+        return ReviewRunOutcome(
+            status="degraded",
+            reason=safe_reason,
+            round_number=round_number,
+            exit_code=0,
+        )
+
+    attempts = max(1, max_provider_attempts)
+    last_provider_error: ReviewProviderError | None = None
+    result = None
+    for attempt in range(1, attempts + 1):
+        try:
+            result = active_provider.review(request)
+            break
+        except ReviewProviderError as exc:
+            last_provider_error = exc
+            if exc.retryable and attempt < attempts:
+                if retry_backoff_seconds > 0:
+                    sleep_fn(retry_backoff_seconds * attempt)
+                continue
+            break
+
+    if result is None:
+        assert last_provider_error is not None
+        safe_reason = redact_secrets(str(last_provider_error), secrets_list)
         _try_post_degraded_notice(
             comment_client=comment_client,
             ctx=ctx,

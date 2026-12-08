@@ -148,10 +148,12 @@ class _FakeProvider:
         *,
         result: ReviewResult | None = None,
         error: Exception | None = None,
+        outcomes: list[ReviewResult | Exception] | None = None,
     ) -> None:
         self.requests: list[ReviewRequest] = []
         self._result = result
         self._error = error
+        self._outcomes = list(outcomes) if outcomes is not None else None
 
     @property
     def provider_name(self) -> str:
@@ -163,6 +165,11 @@ class _FakeProvider:
 
     def review(self, request: ReviewRequest) -> ReviewResult:
         self.requests.append(request)
+        if self._outcomes is not None:
+            nxt = self._outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
         if self._error is not None:
             raise self._error
         assert self._result is not None
@@ -170,8 +177,11 @@ class _FakeProvider:
 
 
 class _FakeHTTPResponse:
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, headers: dict[str, str] | None = None) -> None:
         self._stream = io.BytesIO(body)
+        self.headers = http.client.HTTPMessage()
+        for key, value in (headers or {}).items():
+            self.headers[key] = value
 
     def read(self, amt: int = -1) -> bytes:
         return self._stream.read(amt)
@@ -184,7 +194,7 @@ class _FakeHTTPResponse:
 
 
 class _SequenceHTTPHandler(urllib.request.BaseHandler):
-    def __init__(self, responses: list[bytes | Exception]) -> None:
+    def __init__(self, responses: list[bytes | tuple[bytes, dict[str, str]] | Exception]) -> None:
         self.requests: list[urllib.request.Request] = []
         self._responses = list(responses)
 
@@ -193,6 +203,8 @@ class _SequenceHTTPHandler(urllib.request.BaseHandler):
         item = self._responses.pop(0)
         if isinstance(item, Exception):
             raise item
+        if isinstance(item, tuple):
+            return _FakeHTTPResponse(item[0], headers=item[1])
         return _FakeHTTPResponse(item)
 
 
@@ -234,6 +246,17 @@ def test_reusable_adversarial_review_workflow_enforces_security_boundaries() -> 
     assert "!github.event.pull_request.draft" in content
     assert "timeout-minutes:" in content
 
+    # Reusable workflow must enforce its own job-level concurrency for external callers.
+    assert "concurrency:" in content
+    assert "cancel-in-progress: true" in content
+
+    # core_ref must be explicitly pinned (required: true); never fall back to floating `main`
+    # and never execute code or `uv sync` from `target-repo`.
+    assert "core_ref:" in content
+    assert "required: true" in content
+    assert "|| 'main'" not in content
+    assert 'CORE_DIR="$GITHUB_WORKSPACE/target-repo"' not in content
+
     # Every checkout step must disable credential persistence.
     checkout_count = content.count("uses: actions/checkout@")
     assert checkout_count >= 2
@@ -260,6 +283,7 @@ def test_caller_adversarial_review_workflow_is_safe_and_decoupled_from_ci() -> N
     assert "pull-requests: write" in content
     assert "cancel-in-progress: true" in content
     assert "uses: ./.github/workflows/reusable-adversarial-review.yml" in content
+    assert "core_ref: ${{ github.event.pull_request.base.sha }}" in content
     assert "github.event.pull_request.head.repo.full_name == github.repository" in content
     assert "!github.event.pull_request.draft" in content
     assert "GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}" in content
@@ -701,3 +725,132 @@ def test_codeowners_protects_workflow_and_workflow_guard_tests() -> None:
     }
     assert "/.github/" in protected
     assert "/tests/test_review_workflow.py" in protected
+
+
+def test_collect_pr_git_inputs_handles_non_utf8_diff_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "non-utf8-repo"
+    base_sha = _init_sample_repo(repo)
+    _git(repo, "checkout", "-b", "feat/non-utf8")
+    # Write invalid UTF-8 bytes into a text-like file without NUL so git outputs raw diff bytes.
+    (repo / "legacy.txt").write_bytes(b"header\n\x80\xfe\xff invalid utf8 line\n")
+    head_sha = _commit_all(repo, "add non-utf8 bytes")
+
+    diff_text, changed_files, _ = runner.collect_pr_git_inputs(
+        repo,
+        base_sha=base_sha,
+        head_sha=head_sha,
+    )
+    assert "legacy.txt" in changed_files
+    assert "invalid utf8 line" in diff_text
+
+    # TimeoutExpired during git execution must become RunnerError, not an uncaught exception.
+    def _raise_timeout(*args: object, **kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=["git", "diff"], timeout=30.0)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(runner.RunnerError, match="timed out"):
+        runner.collect_pr_git_inputs(repo, base_sha=base_sha, head_sha=head_sha)
+
+
+def test_run_adversarial_review_degrades_on_invalid_model_and_retries_transient_errors(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "retry-repo"
+    base_sha = _init_sample_repo(repo)
+    _git(repo, "checkout", "-b", "feat/retry")
+    (repo / "app.py").write_text("def greet() -> str:\n    return 'retry'\n", encoding="utf-8")
+    head_sha = _commit_all(repo, "retry change")
+
+    ctx = runner.PullRequestContext(
+        owner="CentralStream1341",
+        repo="lapis-mata",
+        pr_number=22,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        base_branch="develop",
+        head_branch="feat/retry",
+        pr_title="feat: retry",
+        pr_body="",
+        is_fork=False,
+        is_draft=False,
+    )
+
+    # 1. Invalid model name must degrade safely (exit 0) instead of crashing with ValueError.
+    secret_key = "AIzaSyInvalidModelSecret1234567890abcdef"
+    invalid_out = runner.run_adversarial_review(
+        ctx=ctx,
+        repo_dir=repo,
+        api_key=secret_key,
+        comment_client=_FakeCommentClient(),
+        model="models/gemini-2.5-flash",
+    )
+    assert invalid_out.status == "degraded"
+    assert invalid_out.exit_code == 0
+    assert "Invalid Gemini model name" in invalid_out.reason
+    assert secret_key not in invalid_out.reason
+
+    # 2. Retryable error retries once and succeeds on second attempt.
+    sleeps: list[float] = []
+    flaky_provider = _FakeProvider(
+        outcomes=[
+            ReviewProviderError("HTTP 503 transient", status_code=503, retryable=True),
+            ReviewResult(
+                provider="gemini",
+                model="gemini-2.5-flash",
+                verdict="LGTM",
+                summary="リトライ成功。",
+            ),
+        ]
+    )
+    retry_comments = _FakeCommentClient()
+    retry_out = runner.run_adversarial_review(
+        ctx=ctx,
+        repo_dir=repo,
+        api_key=secret_key,
+        comment_client=retry_comments,
+        provider=flaky_provider,
+        sleep_fn=sleeps.append,
+    )
+    assert retry_out.status == "posted"
+    assert retry_out.verdict == "LGTM"
+    assert len(flaky_provider.requests) == 2
+    assert len(sleeps) == 1
+
+    # 3. Non-retryable error must NOT retry.
+    non_retry_sleeps: list[float] = []
+    fatal_provider = _FakeProvider(
+        outcomes=[
+            ReviewProviderError("HTTP 403 forbidden", status_code=403, retryable=False),
+            ReviewResult(provider="gemini", model="gemini-2.5-flash", verdict="LGTM", summary="x"),
+        ]
+    )
+    fatal_out = runner.run_adversarial_review(
+        ctx=ctx,
+        repo_dir=repo,
+        api_key=secret_key,
+        comment_client=_FakeCommentClient(),
+        provider=fatal_provider,
+        sleep_fn=non_retry_sleeps.append,
+    )
+    assert fatal_out.status == "degraded"
+    assert len(fatal_provider.requests) == 1
+    assert non_retry_sleeps == []
+
+
+def test_github_pr_comment_client_fails_closed_when_comments_exceed_pagination_limit() -> None:
+    full_page = json.dumps(
+        [{"body": f"comment {i}", "user": {"login": "u"}} for i in range(runner.COMMENTS_PER_PAGE)]
+    ).encode("utf-8")
+    pages: list[bytes | tuple[bytes, dict[str, str]] | Exception] = [
+        (full_page, {"Link": '<https://api.github.com/next>; rel="next"'})
+        for _ in range(runner.MAX_COMMENT_PAGES)
+    ]
+    client = runner.GitHubPRCommentClient(
+        token="ghs_paginationTestToken1234567890",
+        opener=_make_offline_github_opener(_SequenceHTTPHandler(pages)),
+    )
+    with pytest.raises(runner.RunnerError, match="pagination limit"):
+        client.list_pr_comments(owner="o", repo="r", pr_number=1)

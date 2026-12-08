@@ -3,6 +3,17 @@ name: Reusable Adversarial PR Review
 on:
   workflow_call:
     inputs:
+      core_ref:
+        description: >-
+          Pinned tag or commit SHA of LapisMata Core to execute (required; never falls back to a
+          floating branch, and target PR repository code is never executed).
+        required: true
+        type: string
+      core_repository:
+        description: "LapisMata Core repository (`owner/repo`) hosting the review runner"
+        required: false
+        type: string
+        default: "CentralStream1341/lapis-mata"
       model:
         description: "Gemini model name used by GeminiReviewProvider"
         required: false
@@ -18,16 +29,6 @@ on:
         required: false
         type: number
         default: 8192
-      core_repository:
-        description: "LapisMata Core repository (`owner/repo`) hosting the review runner"
-        required: false
-        type: string
-        default: "CentralStream1341/lapis-mata"
-      core_ref:
-        description: "Pinned tag, branch, or commit SHA of LapisMata Core (blank for same-repo local run)"
-        required: false
-        type: string
-        default: ""
       trusted_bot_authors:
         description: "Comma-separated GitHub logins trusted for hidden SHA review markers"
         required: false
@@ -54,6 +55,10 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft
+    concurrency:
+      group: >-
+        lapis-mata-adversarial-review-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -64,12 +69,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout LapisMata Core (external caller)
-        if: github.repository != inputs.core_repository || inputs.core_ref != ''
+      - name: Checkout trusted LapisMata Core at pinned core_ref
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.core_repository }}
-          ref: ${{ inputs.core_ref || 'main' }}
+          ref: ${{ inputs.core_ref }}
           path: lapis-mata-core
           persist-credentials: false
 
@@ -81,9 +85,8 @@ jobs:
       - name: Set up Python 3.14
         run: uv python install 3.14
 
-      - name: Sync LapisMata Core and run adversarial review
+      - name: Sync trusted LapisMata Core and run adversarial review
         env:
-          USE_EXTERNAL_CORE: ${{ github.repository != inputs.core_repository || inputs.core_ref != '' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REVIEW_TARGET_REPO_DIR: ${{ github.workspace }}/target-repo
@@ -93,10 +96,13 @@ jobs:
           REVIEW_TRUSTED_AUTHORS: ${{ inputs.trusted_bot_authors }}
           REVIEW_POST_DEGRADED_NOTICE: ${{ inputs.post_degraded_notice }}
         run: |
-          if [ "$USE_EXTERNAL_CORE" = "true" ]; then
-            CORE_DIR="$GITHUB_WORKSPACE/lapis-mata-core"
-          else
-            CORE_DIR="$GITHUB_WORKSPACE/target-repo"
+          CORE_DIR="$GITHUB_WORKSPACE/lapis-mata-core"
+          if [ ! -f "$CORE_DIR/.github/scripts/run_adversarial_review.py" ]; then
+            echo "LapisMata adversarial review runner not yet present at pinned core_ref; skipping safely." >&2
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf "### LapisMata Adversarial Review: Skipped (Bootstrap)\n- Runner script not yet present at pinned \`core_ref\`.\n" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
           fi
           uv --directory "$CORE_DIR" sync --locked --no-dev
           uv --directory "$CORE_DIR" run --no-sync python .github/scripts/run_adversarial_review.py
