@@ -12,6 +12,7 @@ dependencies = [
     "cryptography>=51.0.1",
     "mcp[cli]",
     "pyjwt>=2.15.1",
+    "z3-solver>=5.5.0.0",
 ]
 
 [project.scripts]
@@ -43,7 +44,7 @@ select = ["E", "F", "W", "I", "B", "UP", "T20", "PGH003", "PGH004", "RUF100", "S
 [tool.mypy]
 python_version = "3.14"
 strict = true
-mypy_path = "src"
+mypy_path = ["src", "typings"]
 enable_error_code = ["ignore-without-code"]
 
 [tool.importlinter]
@@ -63,9 +64,9 @@ forbidden_modules = [
 
 [tool.poe.tasks]
 dev = "npx --yes @modelcontextprotocol/inspector lapis-mata"
-lint = "ruff check src tests .github/scripts .agents/scripts"
-format-check = "ruff format --check src tests .github/scripts .agents/scripts"
-typecheck = "mypy src tests .github/scripts .agents/scripts"
+lint = "ruff check src tests typings .github/scripts .agents/scripts"
+format-check = "ruff format --check src tests typings .github/scripts .agents/scripts"
+typecheck = "mypy src tests typings .github/scripts .agents/scripts"
 arch = "lint-imports"
 test = "pytest"
 check = ["lint", "format-check", "typecheck", "arch", "test"]
