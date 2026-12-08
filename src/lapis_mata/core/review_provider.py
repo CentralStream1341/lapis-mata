@@ -7,7 +7,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from http.client import HTTPMessage
 from typing import IO, Protocol, runtime_checkable
 
@@ -25,7 +25,8 @@ from lapis_mata.core.review_prompt import build_adversarial_review_prompt
 
 GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com"
 GEMINI_API_HOST: str = "generativelanguage.googleapis.com"
-DEFAULT_GEMINI_MODEL: str = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
+DEFAULT_GEMINI_FALLBACK_MODEL: str = "gemini-3.6-flash"
 DEFAULT_GEMINI_MAX_OUTPUT_TOKENS: int = 8_192
 MIN_GEMINI_MAX_OUTPUT_TOKENS: int = 256
 MAX_GEMINI_MAX_OUTPUT_TOKENS: int = 65_536
@@ -434,6 +435,7 @@ class GeminiReviewProvider:
         timeout: float = GEMINI_TIMEOUT_SECONDS,
         max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
         thinking_budget: int | None = None,
+        temperature: float | None = None,
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         cleaned_key = api_key.strip()
@@ -465,6 +467,13 @@ class GeminiReviewProvider:
             raise ValueError(
                 f"`thinking_budget` must be between 0 and {MAX_GEMINI_THINKING_BUDGET}."
             )
+        if temperature is not None and (
+            isinstance(temperature, bool)
+            or not math.isfinite(temperature)
+            or temperature < 0.0
+            or temperature > 2.0
+        ):
+            raise ValueError("`temperature` must be a finite number in [0.0, 2.0].")
 
         self._api_key = cleaned_key
         self._model = _validate_model_name(model)
@@ -472,6 +481,7 @@ class GeminiReviewProvider:
         self._timeout = float(timeout)
         self._max_output_tokens = max_output_tokens
         self._thinking_budget = thinking_budget
+        self._temperature = float(temperature) if temperature is not None else None
         self._opener = opener or urllib.request.build_opener(_RefuseAllRedirectsHandler())
 
     def __repr__(self) -> str:
@@ -494,11 +504,12 @@ class GeminiReviewProvider:
         url = f"{self._base_url}/v1beta/models/{encoded_model}:generateContent"
 
         generation_config: dict[str, object] = {
-            "temperature": 0.1,
             "maxOutputTokens": self._max_output_tokens,
             "responseMimeType": "application/json",
             "responseSchema": _GEMINI_REVIEW_RESPONSE_SCHEMA,
         }
+        if self._temperature is not None:
+            generation_config["temperature"] = self._temperature
         if self._thinking_budget is not None:
             generation_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
 
@@ -586,3 +597,49 @@ class GeminiReviewProvider:
             usage=usage,
             secrets=secrets_list,
         )
+
+
+class FallbackReviewProvider:
+    """Composite ReviewProvider that falls back on retryable or model-not-found (404) errors."""
+
+    def __init__(self, providers: Sequence[ReviewProvider]) -> None:
+        if not providers:
+            raise ValueError("`providers` must contain at least one ReviewProvider.")
+        self._providers: tuple[ReviewProvider, ...] = tuple(providers)
+
+    def __repr__(self) -> str:
+        models = ", ".join(p.model_name for p in self._providers)
+        return f"FallbackReviewProvider(models=[{models}])"
+
+    @property
+    def provider_name(self) -> str:
+        return self._providers[0].provider_name
+
+    @property
+    def model_name(self) -> str:
+        return self._providers[0].model_name
+
+    def review(self, request: ReviewRequest) -> ReviewResult:
+        failures: list[str] = []
+        last_error: ReviewProviderError | None = None
+        for idx, candidate in enumerate(self._providers):
+            try:
+                return candidate.review(request)
+            except ReviewProviderError as exc:
+                last_error = exc
+                should_fallback = exc.retryable or exc.status_code == 404
+                if not should_fallback and idx == 0:
+                    raise
+                detail = truncate_output(str(exc), max_chars=400)
+                failures.append(f"{candidate.model_name}: {detail}")
+                if not should_fallback or idx == len(self._providers) - 1:
+                    break
+        assert last_error is not None
+        if len(failures) == 1:
+            raise last_error
+        combined = truncate_output(" | ".join(failures), max_chars=1_500)
+        raise ReviewProviderError(
+            f"All review providers failed ({combined})",
+            status_code=last_error.status_code,
+            retryable=last_error.retryable,
+        ) from None
