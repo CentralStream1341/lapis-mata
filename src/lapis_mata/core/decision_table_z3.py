@@ -456,6 +456,27 @@ def validate_with_z3(
     max_findings: int = MAX_FINDINGS_PER_CATEGORY,
 ) -> ValidationReport:
     """Validate completeness, overlaps/contradictions, and dead rules using Z3 SMT."""
+    try:
+        return _validate_with_z3_impl(
+            spec,
+            per_query_timeout_ms=per_query_timeout_ms,
+            total_timeout_ms=total_timeout_ms,
+            max_findings=max_findings,
+        )
+    except z3.Z3Exception as exc:
+        raise DecisionTableError(
+            f"Z3 solver internal error during validation: {exc}",
+            "Simplify the decision table constraints and retry validation.",
+        ) from exc
+
+
+def _validate_with_z3_impl(
+    spec: DecisionTableSpec,
+    *,
+    per_query_timeout_ms: int,
+    total_timeout_ms: int,
+    max_findings: int,
+) -> ValidationReport:
     deadline = _now_monotonic() + (total_timeout_ms / 1_000.0)
     env = _encode_spec(spec)
 
@@ -668,19 +689,64 @@ def generate_z3_test_cases(
     per_query_timeout_ms: int = DEFAULT_SOLVER_TIMEOUT_MS,
     total_timeout_ms: int = DEFAULT_TOTAL_TIMEOUT_MS,
 ) -> tuple[DecisionTestCase, ...]:
-    """Deterministically generate representative + boundary test cases using Z3."""
+    """Deterministically generate representative + boundary test cases using Z3 (2-pass)."""
+    try:
+        return _generate_z3_test_cases_impl(
+            spec,
+            include_boundaries=include_boundaries,
+            max_cases_per_rule=max_cases_per_rule,
+            max_total_cases=max_total_cases,
+            per_query_timeout_ms=per_query_timeout_ms,
+            total_timeout_ms=total_timeout_ms,
+        )
+    except z3.Z3Exception as exc:
+        raise DecisionTableError(
+            f"Z3 solver internal error during test case generation: {exc}",
+            "Simplify the decision table constraints and retry.",
+        ) from exc
+
+
+def _generate_z3_test_cases_impl(
+    spec: DecisionTableSpec,
+    *,
+    include_boundaries: bool,
+    max_cases_per_rule: int,
+    max_total_cases: int,
+    per_query_timeout_ms: int,
+    total_timeout_ms: int,
+) -> tuple[DecisionTestCase, ...]:
     deadline = _now_monotonic() + (total_timeout_ms / 1_000.0)
     env = _encode_spec(spec)
     boundary_candidates = _collect_numeric_boundary_candidates(spec) if include_boundaries else {}
 
-    cases: list[DecisionTestCase] = []
+    cases_by_rule: list[list[DecisionTestCase]] = [[] for _ in spec.rules]
     seen_inputs: set[tuple[tuple[str, str, CaseValue], ...]] = set()
+    total_recorded = 0
+    rule_solvers: list[z3.Solver] = []
     prior_exprs: list[z3.BoolRef] = []
 
-    for idx, rule in enumerate(spec.rules):
-        if len(cases) >= max_total_cases:
-            break
+    def _try_record(rule_idx: int, model: z3.ModelRef) -> bool:
+        nonlocal total_recorded
+        if total_recorded >= max_total_cases or len(cases_by_rule[rule_idx]) >= max_cases_per_rule:
+            return False
+        assignment = _extract_model_assignment(spec, env, model)
+        key = tuple((k, type(assignment[k]).__name__, assignment[k]) for k in sorted(assignment))
+        if key in seen_inputs:
+            return False
+        seen_inputs.add(key)
+        rule = spec.rules[rule_idx]
+        cases_by_rule[rule_idx].append(
+            DecisionTestCase(
+                rule_id=rule.rule_id,
+                inputs=assignment,
+                expected=rule.then_value,
+            )
+        )
+        total_recorded += 1
+        return True
 
+    # Pass 1: Guarantee 1 representative case per rule (up to max_total_cases).
+    for idx, rule in enumerate(spec.rules):
         effective_clauses: list[z3.BoolRef] = [env.domain_constraint, env.rule_exprs[idx]]
         if spec.match_policy == "first_match" and prior_exprs:
             effective_clauses.append(z3.Not(_z3_or(prior_exprs, env.ctx)))
@@ -688,49 +754,44 @@ def generate_z3_test_cases(
         rule_solver = z3.Solver(ctx=env.ctx)
         rule_solver.set("random_seed", 0)
         rule_solver.add(_z3_and(effective_clauses, env.ctx))
+        rule_solvers.append(rule_solver)
 
-        rule_cases_count = 0
-
-        def _try_record(model: z3.ModelRef, current_rule: DecisionRule = rule) -> bool:
-            nonlocal rule_cases_count
-            assignment = _extract_model_assignment(spec, env, model)
-            key = tuple(
-                (k, type(assignment[k]).__name__, assignment[k]) for k in sorted(assignment)
+        if total_recorded < max_total_cases:
+            rep_res = _check_with_budget(
+                rule_solver,
+                deadline=deadline,
+                per_query_timeout_ms=per_query_timeout_ms,
+                stage=f"case_generation_rep:{rule.rule_id}",
             )
-            if key in seen_inputs:
-                return False
-            seen_inputs.add(key)
-            cases.append(
-                DecisionTestCase(
-                    rule_id=current_rule.rule_id,
-                    inputs=assignment,
-                    expected=current_rule.then_value,
-                )
-            )
-            rule_cases_count += 1
-            return True
+            if rep_res == z3.sat:
+                _try_record(idx, rule_solver.model())
 
-        # 1. Mandatory representative case for this rule.
-        rep_res = _check_with_budget(
-            rule_solver,
-            deadline=deadline,
-            per_query_timeout_ms=per_query_timeout_ms,
-            stage=f"case_generation_rep:{rule.rule_id}",
-        )
-        if rep_res == z3.sat:
-            _try_record(rule_solver.model())
+        prior_exprs.append(env.rule_exprs[idx])
 
-        # 2. Boundary cases via push/pop on standard Solver (no z3.Optimize).
-        if include_boundaries and rule_cases_count < max_cases_per_rule:
-            for var in sorted(spec.variables, key=lambda v: v.name):
-                if rule_cases_count >= max_cases_per_rule or len(cases) >= max_total_cases:
+    # Pass 2: Distribute remaining case budget across rules for numeric boundary coverage.
+    if include_boundaries and total_recorded < max_total_cases:
+        sorted_vars = sorted(spec.variables, key=lambda v: v.name)
+        for idx, rule in enumerate(spec.rules):
+            if total_recorded >= max_total_cases:
+                break
+            if len(cases_by_rule[idx]) >= max_cases_per_rule:
+                continue
+            rule_solver = rule_solvers[idx]
+            for var in sorted_vars:
+                if (
+                    len(cases_by_rule[idx]) >= max_cases_per_rule
+                    or total_recorded >= max_total_cases
+                ):
                     break
                 pts = boundary_candidates.get(var.name)
                 if not pts:
                     continue
                 z_var = env.arith_vars[var.name]
                 for pt in pts:
-                    if rule_cases_count >= max_cases_per_rule or len(cases) >= max_total_cases:
+                    if (
+                        len(cases_by_rule[idx]) >= max_cases_per_rule
+                        or total_recorded >= max_total_cases
+                    ):
                         break
                     rule_solver.push()
                     if isinstance(var, IntVariable):
@@ -746,9 +807,10 @@ def generate_z3_test_cases(
                         stage=f"case_generation_boundary:{rule.rule_id}:{var.name}",
                     )
                     if b_res == z3.sat:
-                        _try_record(rule_solver.model())
+                        _try_record(idx, rule_solver.model())
                     rule_solver.pop()
 
-        prior_exprs.append(env.rule_exprs[idx])
-
-    return tuple(cases)
+    ordered_cases: list[DecisionTestCase] = []
+    for bucket in cases_by_rule:
+        ordered_cases.extend(bucket)
+    return tuple(ordered_cases)

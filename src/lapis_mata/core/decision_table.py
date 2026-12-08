@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -23,6 +24,7 @@ from lapis_mata.core.decision_table_schema import (
     EnumVariable,
     format_assignment,
     format_then_for_json,
+    is_valid_identifier,
     load_decision_table_file,
     parse_decision_table_json,
 )
@@ -46,6 +48,10 @@ EngineChoice = Literal["auto", "cartesian", "z3"]
 MAX_PREVIEW_CASES: int = 20
 MAX_CASES_PER_RULE_LIMIT: int = 50
 MAX_TOTAL_CASES_LIMIT: int = 1_000
+
+
+def _now_monotonic() -> float:
+    return time.monotonic()
 
 
 def _matches_discrete_rule(rule: DecisionRule, assignment: dict[str, CaseValue]) -> bool:
@@ -309,10 +315,23 @@ def generate_test_cases(
 def to_pytest_params(
     spec: DecisionTableSpec,
     cases: Sequence[DecisionTestCase],
+    *,
+    expected_argname: str = "expected",
 ) -> tuple[list[str], list[tuple[object, ...]], list[str]]:
     """Convert generated cases into `(argnames, argvalues, ids)` for pytest.mark.parametrize."""
+    if not is_valid_identifier(expected_argname):
+        raise DecisionTableError(
+            f"Invalid `expected_argname` `{expected_argname}`: must be a valid identifier.",
+            "Pass a valid Python identifier for `expected_argname` (e.g. `expected_output`).",
+        )
+    if expected_argname in spec.variable_map:
+        raise DecisionTableError(
+            f"`expected_argname` (`{expected_argname}`) collides with input variable "
+            f"`{expected_argname}`.",
+            "Pass a non-conflicting `expected_argname` (e.g. `expected_output`).",
+        )
     var_names = [var.name for var in spec.variables]
-    argnames = [*var_names, "expected"]
+    argnames = [*var_names, expected_argname]
     argvalues: list[tuple[object, ...]] = []
     ids: list[str] = []
     for idx, case in enumerate(cases, start=1):
@@ -329,6 +348,7 @@ def load_pytest_cases(
     include_boundaries: bool = True,
     max_cases_per_rule: int = DEFAULT_MAX_CASES_PER_RULE,
     max_total_cases: int = DEFAULT_MAX_TOTAL_CASES,
+    expected_argname: str = "expected",
 ) -> tuple[list[str], list[tuple[object, ...]], list[str]]:
     """Load, validate, and convert a decision table JSON file into parametrize inputs."""
     if cwd is not None:
@@ -346,7 +366,7 @@ def load_pytest_cases(
         max_cases_per_rule=max_cases_per_rule,
         max_total_cases=max_total_cases,
     )
-    return to_pytest_params(spec, cases)
+    return to_pytest_params(spec, cases, expected_argname=expected_argname)
 
 
 def _format_report_output(
@@ -505,6 +525,7 @@ def validate_decision_table(
             spec = parse_decision_table_json(table_json)
 
         total_budget_ms = max(DEFAULT_TOTAL_TIMEOUT_MS, solver_timeout_ms * 2)
+        started = _now_monotonic()
         report = validate_decision_table_spec(
             spec,
             per_query_timeout_ms=solver_timeout_ms,
@@ -512,12 +533,20 @@ def validate_decision_table(
         )
         cases: tuple[DecisionTestCase, ...] | None = None
         if report.passed and include_test_cases:
+            elapsed_ms = int((_now_monotonic() - started) * 1_000)
+            remaining_budget_ms = total_budget_ms - elapsed_ms
+            if remaining_budget_ms <= 0:
+                raise DecisionTableError(
+                    "Decision table validation exhausted total time budget before test case "
+                    "generation.",
+                    "Simplify the decision table or call with `include_test_cases=False`.",
+                )
             cases = generate_test_cases(
                 spec,
                 max_cases_per_rule=max_cases_per_rule,
                 max_total_cases=max_total_cases,
-                per_query_timeout_ms=solver_timeout_ms,
-                total_timeout_ms=total_budget_ms,
+                per_query_timeout_ms=min(solver_timeout_ms, remaining_budget_ms),
+                total_timeout_ms=remaining_budget_ms,
                 prevalidated_report=report,
             )
         return _format_report_output(spec, report, cases)

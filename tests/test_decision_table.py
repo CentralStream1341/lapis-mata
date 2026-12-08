@@ -1293,3 +1293,175 @@ def test_real_and_decimal_table_directly_drives_pytest_parametrize(
     else:
         actual = {"rate": Decimal("0.2")}
     assert actual == expected
+
+
+def test_zero_with_extreme_exponent_is_rejected_without_oom() -> None:
+    for bad_token in ("0e1000000000", "0e-1000000000", "-0e1000000000"):
+        in_var = (
+            '{"variables":{"r":{"type":"real","min":'
+            + bad_token
+            + ',"max":1}},"rules":[{"id":"R1","when":{},"then":1}]}'
+        )
+        out_var = validate_decision_table(table_json=in_var)
+        assert out_var.startswith("ERROR:")
+        assert "exponent exceeds" in out_var
+        assert "Next step:" in out_var
+
+        in_then = (
+            '{"variables":{"x":{"type":"bool"}},'
+            '"rules":[{"id":"R1","when":{},"then":{"amt":' + bad_token + "}}]}"
+        )
+        out_then = validate_decision_table(table_json=in_then)
+        assert out_then.startswith("ERROR:")
+        assert "exponent exceeds" in out_then
+        assert "Next step:" in out_then
+
+    # Normal bounded zero with small exponent is normalized cleanly to Decimal("0").
+    ok_raw = (
+        '{"variables":{"x":{"type":"bool"}},"rules":[{"id":"R1","when":{},"then":{"amt":0e-5}}]}'
+    )
+    ok_spec = parse_decision_table_json(ok_raw)
+    assert ok_spec.rules[0].then_value == {"amt": Decimal("0")}
+    ok_out = validate_decision_table(table_json=ok_raw)
+    assert ok_out.startswith("Status: PASS")
+
+
+def test_deeply_nested_json_rejected_before_recursion_error() -> None:
+    deep_list = ("[" * 5_000) + ("]" * 5_000)
+    out_list = validate_decision_table(table_json=deep_list)
+    assert out_list.startswith("ERROR:")
+    assert "nesting depth" in out_list
+    assert "Next step:" in out_list
+
+    deep_obj = ('{"a":' * 5_000) + "1" + ("}" * 5_000)
+    out_obj = validate_decision_table(table_json=deep_obj)
+    assert out_obj.startswith("ERROR:")
+    assert "nesting depth" in out_obj
+    assert "Next step:" in out_obj
+
+    # Brackets inside string literals (including escaped quotes) must not trigger false positives.
+    brackety_str = '[[[[[[[[[[[[[[[[[[[[[[\\"[{{{[[["'
+    ok_out = validate_decision_table(
+        table_json=_dump(
+            {
+                "description": brackety_str,
+                "variables": {"x": {"type": "bool"}},
+                "rules": [{"id": "R1", "when": {}, "then": brackety_str}],
+            }
+        )
+    )
+    assert ok_out.startswith("Status: PASS")
+
+
+def test_to_pytest_params_and_load_pytest_cases_expected_argname_collision(
+    tmp_path: Path,
+) -> None:
+    payload = _dump(
+        {
+            "variables": {"expected": {"type": "bool"}},
+            "rules": [
+                {"id": "R_T", "when": {"expected": {"eq": True}}, "then": "yes"},
+                {"id": "R_F", "when": {"expected": {"eq": False}}, "then": "no"},
+            ],
+        }
+    )
+    spec = parse_decision_table_json(payload)
+    cases = generate_test_cases(spec)
+
+    with pytest.raises(DecisionTableError, match="collides with input variable"):
+        to_pytest_params(spec, cases)
+
+    with pytest.raises(DecisionTableError, match="Invalid `expected_argname`"):
+        to_pytest_params(spec, cases, expected_argname="123bad")
+
+    argnames, argvalues, ids = to_pytest_params(spec, cases, expected_argname="expected_output")
+    assert argnames == ["expected", "expected_output"]
+    assert len(argvalues) == len(ids) == 2
+
+    spec_file = tmp_path / "expected_var.json"
+    spec_file.write_text(payload, encoding="utf-8")
+    with pytest.raises(DecisionTableError, match="collides with input variable"):
+        load_pytest_cases(spec_file)
+    loaded_names, loaded_values, _ = load_pytest_cases(spec_file, expected_argname="result")
+    assert loaded_names == ["expected", "result"]
+    assert len(loaded_values) == 2
+
+
+def test_z3_exception_isolated_and_total_budget_shared_across_phases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import z3
+
+    import lapis_mata.core.decision_table as dt_mod
+
+    raw_json = _dump(
+        {
+            "variables": {"x": {"type": "int", "min": 0, "max": 10}},
+            "rules": [{"id": "R1", "when": {}, "then": "ok"}],
+        }
+    )
+
+    # 1. Z3Exception inside solver is converted into DecisionTableError / ERROR: string.
+    def _raise_z3(self: z3.Solver, *assumptions: z3.BoolRef) -> z3.CheckSatResult:
+        raise z3.Z3Exception("simulated internal z3 error")
+
+    monkeypatch.setattr(z3.Solver, "check", _raise_z3)
+    with pytest.raises(DecisionTableError, match="Z3 solver internal error"):
+        validate_decision_table_spec(parse_decision_table_json(raw_json), engine="z3")
+    err_out = validate_decision_table(table_json=raw_json)
+    assert err_out.startswith("ERROR:")
+    assert "Z3 solver internal error" in err_out
+    assert "Next step:" in err_out
+
+    monkeypatch.undo()
+
+    # 2. Shared total budget: if validation consumes the budget, case generation stops immediately.
+    calls = 0
+
+    def _exhausted_after_validation() -> float:
+        nonlocal calls
+        calls += 1
+        return 100.0 if calls == 1 else 200.0
+
+    monkeypatch.setattr(dt_mod, "_now_monotonic", _exhausted_after_validation)
+    budget_out = validate_decision_table(
+        table_json=raw_json,
+        include_test_cases=True,
+        solver_timeout_ms=100,
+    )
+    assert budget_out.startswith("ERROR:")
+    assert "exhausted total time budget" in budget_out
+    assert "Next step:" in budget_out
+
+
+def test_two_pass_z3_case_generation_guarantees_every_rule_gets_representative() -> None:
+    # 6 disjoint numeric rules with max_cases_per_rule=5 and max_total_cases=6:
+    # 2-pass generation must guarantee 1 case per rule (all 6 rules covered) instead of
+    # letting R1 consume 5 of the 6 slots.
+    spec = parse_decision_table_json(
+        _dump(
+            {
+                "match_policy": "exclusive",
+                "variables": {"x": {"type": "int", "min": 0, "max": 59}},
+                "rules": [
+                    {
+                        "id": f"R{i}",
+                        "when": {"x": {"gte": i * 10, "lte": i * 10 + 9}},
+                        "then": i,
+                    }
+                    for i in range(6)
+                ],
+            }
+        )
+    )
+    cases_6 = generate_test_cases(spec, max_cases_per_rule=5, max_total_cases=6)
+    assert len(cases_6) == 6
+    assert [c.rule_id for c in cases_6] == [f"R{i}" for i in range(6)]
+
+    # With budget 10, all 6 rules still get >= 1 representative and 4 boundary cases fill the rest,
+    # returned in stable rule-definition order.
+    cases_10 = generate_test_cases(spec, max_cases_per_rule=5, max_total_cases=10)
+    assert len(cases_10) == 10
+    assert {c.rule_id for c in cases_10} == {f"R{i}" for i in range(6)}
+    rule_order = [int(c.rule_id[1:]) for c in cases_10]
+    assert rule_order == sorted(rule_order)

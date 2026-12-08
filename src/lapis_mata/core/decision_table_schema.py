@@ -257,14 +257,21 @@ def _parse_json_float(token: str) -> StrictReal:
             f"Non-finite decimal literal `{token}` is forbidden.",
             "Replace non-finite numbers with finite decimals.",
         )
-    if not dec.is_zero() and abs(dec.adjusted()) > MAX_DECIMAL_EXPONENT:
+    exp = dec.as_tuple().exponent
+    if not isinstance(exp, int):
+        raise DecisionTableError(
+            f"Non-finite decimal literal `{token}` is forbidden.",
+            "Replace non-finite numbers with finite decimals.",
+        )
+    if abs(dec.adjusted()) > MAX_DECIMAL_EXPONENT or abs(exp) > MAX_DECIMAL_EXPONENT:
         raise DecisionTableError(
             f"Decimal literal `{token}` exponent exceeds +/-{MAX_DECIMAL_EXPONENT}.",
             f"Keep decimal magnitudes within 10^-{MAX_DECIMAL_EXPONENT}.."
             f"10^{MAX_DECIMAL_EXPONENT}.",
         )
-    frac = Fraction(dec)
-    return StrictReal(raw=token, decimal=dec, fraction=frac)
+    normalized_dec = Decimal("0") if dec.is_zero() else dec
+    frac = Fraction(normalized_dec)
+    return StrictReal(raw=token, decimal=normalized_dec, fraction=frac)
 
 
 def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -277,6 +284,38 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, obje
             )
         obj[key] = val
     return obj
+
+
+def is_valid_identifier(name: str) -> bool:
+    return bool(_IDENTIFIER_RE.match(name))
+
+
+def _prescan_json_depth(raw_json: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Reject excessively nested JSON before calling json.loads to prevent RecursionError."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw_json:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise DecisionTableError(
+                    f"JSON nesting depth exceeds maximum allowed depth ({max_depth}).",
+                    f"Flatten the decision table JSON to at most {max_depth} nesting levels.",
+                )
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
 
 
 def _enforce_max_json_depth(root: object, max_depth: int = MAX_JSON_DEPTH) -> None:
@@ -734,6 +773,8 @@ def parse_decision_table_json(raw_json: str) -> DecisionTableSpec:
             f"Reduce the decision table JSON size to at most {MAX_INPUT_BYTES} bytes.",
         )
 
+    _prescan_json_depth(raw_json, MAX_JSON_DEPTH)
+
     try:
         parsed = json.loads(
             raw_json,
@@ -744,6 +785,11 @@ def parse_decision_table_json(raw_json: str) -> DecisionTableSpec:
         )
     except DecisionTableError:
         raise
+    except RecursionError as exc:
+        raise DecisionTableError(
+            f"JSON nesting depth exceeds maximum allowed depth ({MAX_JSON_DEPTH}).",
+            f"Flatten the decision table JSON to at most {MAX_JSON_DEPTH} nesting levels.",
+        ) from exc
     except json.JSONDecodeError as exc:
         raise DecisionTableError(
             f"Invalid JSON syntax at line {exc.lineno}, column {exc.colno}: {exc.msg}.",
