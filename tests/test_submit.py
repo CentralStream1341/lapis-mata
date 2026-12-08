@@ -179,6 +179,8 @@ def _setup_workspace_and_remote(
     )
     cfg_path.chmod(0o600)
     monkeypatch.setenv("LAPIS_MATA_CREDENTIALS_DIR", str(cred_dir))
+    # Clear any inherited recursion guard so dogfooding submit_for_review on lapis-mata works.
+    monkeypatch.delenv(CHECK_ACTIVE_ENV_VAR, raising=False)
 
     # 3. Install a fast stub `make` on PATH so verification tests run real subprocesses.
     fake_bin = tmp_path / "fakebin"
@@ -866,3 +868,30 @@ def test_check_interface_resolution_poe_priority_and_remote_base_edge_cases(
     assert "0 commits ahead" in res_ancestor
     # Verify nothing was pushed to feature/demo on remote.
     assert _git(ahead_bare, "ls-remote", str(ahead_bare), "refs/heads/feature/demo") == ""
+
+
+def test_setup_workspace_clears_inherited_check_active_env_for_dogfooding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate running pytest inside an outer submit_for_review verification subprocess.
+    monkeypatch.setenv(CHECK_ACTIVE_ENV_VAR, "1")
+    work_repo, _, _ = _setup_workspace_and_remote(tmp_path, monkeypatch)
+    assert CHECK_ACTIVE_ENV_VAR not in os.environ
+
+    client = _FakeGitHubClient()
+    (work_repo / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+    res_ok = submit_for_review(
+        str(work_repo),
+        ["app.py"],
+        "feat: set VALUE=42",
+        "Dogfood test",
+        api_client=client,
+    )
+    assert "Status: CREATED" in res_ok
+
+    # Explicit recursion inside a test must still be blocked.
+    monkeypatch.setenv(CHECK_ACTIVE_ENV_VAR, "1")
+    res_rec = submit_for_review(str(work_repo), [], "", "Dogfood test", api_client=client)
+    assert res_rec.startswith("ERROR:")
+    assert "Recursive" in res_rec
