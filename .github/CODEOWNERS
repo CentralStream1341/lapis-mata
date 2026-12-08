@@ -13,3 +13,5 @@
 /tests/test_git_guard_hook.py   @CentralStream1341
 /tests/test_cheat_guard.py      @CentralStream1341
 /tests/test_z3_smoke.py         @CentralStream1341
+/tests/test_phase3_templates_and_skill.py @CentralStream1341
+/tests/test_phase4_rubedo_governance.py   @CentralStream1341
