@@ -11,6 +11,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 Z3_STUB_PATH = REPO_ROOT / "typings" / "z3" / "__init__.pyi"
 
 
+def _add_pigeonhole_problem(solver: z3.Solver, ctx: z3.Context, holes: int) -> None:
+    """Encode the propositional pigeonhole principle (holes + 1 pigeons in `holes` holes).
+
+    Pure propositional SAT is decidable (never incomplete), making timeout behavior
+    independent of nonlinear arithmetic heuristics across Z3 versions.
+    """
+    pigeons = holes + 1
+    placed = [[z3.Bool(f"p_{i}_{j}", ctx=ctx) for j in range(holes)] for i in range(pigeons)]
+    for i in range(pigeons):
+        solver.add(z3.Or(placed[i][0], *placed[i][1:]))
+    for j in range(holes):
+        for i1 in range(pigeons):
+            for i2 in range(i1 + 1, pigeons):
+                solver.add(z3.Or(z3.Not(placed[i1][j]), z3.Not(placed[i2][j])))
+
+
 def test_z3_basic_int_real_bool_solving_with_isolated_context() -> None:
     version = z3.get_version_string()
     assert isinstance(version, str)
@@ -33,10 +49,11 @@ def test_z3_basic_int_real_bool_solving_with_isolated_context() -> None:
     assert isinstance(q_high, z3.RatNumRef)
     assert isinstance(zero, z3.IntNumRef)
 
+    # Verify unary And/Or preserve the isolated context.
+    solver.add(z3.And(x >= zero))
+    solver.add(z3.Or(x < 10))
     solver.add(
         z3.And(
-            x >= zero,
-            x < 10,
             z3.Not(z3.Distinct(x, z3.IntVal(7, ctx=ctx))),
             y > q_low,
             y <= q_high,
@@ -76,15 +93,7 @@ def test_z3_solver_timeout_returns_unknown_without_hanging() -> None:
     solver = z3.Solver(ctx=ctx)
     solver.set("timeout", 1)
     solver.set("random_seed", 0)
-
-    variables = [z3.Int(f"v{i}", ctx=ctx) for i in range(12)]
-    for var in variables:
-        solver.add(var >= 0, var <= 1_000)
-
-    cube_sum: z3.ArithRef = variables[0] * variables[0] * variables[0]
-    for var in variables[1:]:
-        cube_sum = cube_sum + (var * var * var)
-    solver.add(z3.Not(z3.Distinct(cube_sum, z3.IntVal(987_654_321, ctx=ctx))))
+    _add_pigeonhole_problem(solver, ctx, holes=13)
 
     started = time.monotonic()
     result = solver.check()
@@ -92,7 +101,10 @@ def test_z3_solver_timeout_returns_unknown_without_hanging() -> None:
 
     assert elapsed < 5.0, f"Z3 timeout took unexpectedly long: {elapsed:.2f}s"
     assert result == z3.unknown
-    assert "timeout" in solver.reason_unknown().lower()
+    reason = solver.reason_unknown().lower()
+    assert any(token in reason for token in ("timeout", "canceled")), (
+        f"Unexpected reason_unknown: {reason!r}"
+    )
 
 
 def test_z3_import_and_solve_emit_nothing_to_stdout() -> None:
@@ -113,13 +125,15 @@ def test_z3_import_and_solve_emit_nothing_to_stdout() -> None:
         "s.pop()\n"
         "s2 = z3.Solver(ctx=ctx)\n"
         "s2.set('timeout', 1)\n"
-        "vs = [z3.Int(f'v{i}', ctx=ctx) for i in range(12)]\n"
-        "for v in vs:\n"
-        "    s2.add(v >= 0, v <= 1000)\n"
-        "expr = vs[0] * vs[0] * vs[0]\n"
-        "for v in vs[1:]:\n"
-        "    expr = expr + v * v * v\n"
-        "s2.add(z3.Not(z3.Distinct(expr, z3.IntVal(987654321, ctx=ctx))))\n"
+        "s2.set('random_seed', 0)\n"
+        "holes = 13\n"
+        "p = [[z3.Bool(f'p_{i}_{j}', ctx=ctx) for j in range(holes)] for i in range(holes + 1)]\n"
+        "for i in range(holes + 1):\n"
+        "    s2.add(z3.Or(p[i][0], *p[i][1:]))\n"
+        "for j in range(holes):\n"
+        "    for i1 in range(holes + 1):\n"
+        "        for i2 in range(i1 + 1, holes + 1):\n"
+        "            s2.add(z3.Or(z3.Not(p[i1][j]), z3.Not(p[i2][j])))\n"
         "assert s2.check() == z3.unknown\n"
     )
 
@@ -154,3 +168,16 @@ def test_z3_stub_symbols_match_runtime_module() -> None:
             assert callable(runtime_fn), f"z3.{node.name} is not callable at runtime"
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             assert hasattr(z3, node.target.id), f"z3.{node.target.id} missing at runtime"
+
+    # Verify tightened stub arity/positional-only contracts in typings/z3/__init__.pyi.
+    funcs_by_name = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert len(funcs_by_name["And"].args.posonlyargs) == 1
+    assert len(funcs_by_name["Or"].args.posonlyargs) == 1
+    assert len(funcs_by_name["Distinct"].args.posonlyargs) == 2
+
+    classes_by_name = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    solver_methods = {
+        m.name: m for m in classes_by_name["Solver"].body if isinstance(m, ast.FunctionDef)
+    }
+    # posonlyargs includes `self`, `key`, `value`.
+    assert len(solver_methods["set"].args.posonlyargs) == 3
