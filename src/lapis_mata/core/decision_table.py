@@ -416,10 +416,10 @@ def _format_report_output(
             )
             lines.append(f"  {idx}. {finding.rule_a} vs {finding.rule_b} at {example}")
 
+    next_step_suffix = ""
     if not report.passed:
-        lines.append("")
-        lines.append(
-            "Next step: Resolve the listed gaps/contradictions/overlaps/unreachable rules "
+        next_step_suffix = (
+            "\n\nNext step: Resolve the listed gaps/contradictions/overlaps/unreachable rules "
             "(or present A/B options to the human for uncovered cases) and re-run validation."
         )
     elif cases is not None:
@@ -441,7 +441,11 @@ def _format_report_output(
                 "`lapis_mata.core.load_pytest_cases()`)"
             )
 
-    return truncate_output(redact_secrets("\n".join(lines)), max_chars=MAX_OUTPUT_CHARS)
+    body = redact_secrets("\n".join(lines))
+    if next_step_suffix:
+        body_budget = max(0, MAX_OUTPUT_CHARS - len(next_step_suffix))
+        return f"{truncate_output(body, max_chars=body_budget)}{next_step_suffix}"
+    return truncate_output(body, max_chars=MAX_OUTPUT_CHARS)
 
 
 def validate_decision_table(

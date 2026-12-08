@@ -452,6 +452,18 @@ def test_ast_guard_allows_compliant_subprocess_run() -> None:
             "import builtins\ngetattr(builtins, 'eval')\n",
             "Forbidden dynamic getattr() on sensitive module: builtins",
         ),
+        (
+            "import builtins as b\nb.eval('1')\n",
+            "Forbidden dynamic builtin: builtins.eval",
+        ),
+        (
+            "from builtins import *\n",
+            "Forbidden wildcard import from builtins",
+        ),
+        (
+            "import builtins\nfrom builtins import getattr as g\ng(builtins, 'eval')\n",
+            "Forbidden dynamic getattr() on sensitive module: builtins",
+        ),
     ],
 )
 def test_ast_guard_detects_all_bypass_patterns(bad_snippet: str, expected_rule: str) -> None:

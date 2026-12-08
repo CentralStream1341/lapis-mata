@@ -230,6 +230,10 @@ def _encode_spec(spec: DecisionTableSpec) -> _Z3EncodedEnv:
     )
 
 
+def _now_monotonic() -> float:
+    return time.monotonic()
+
+
 def _check_with_budget(
     solver: z3.Solver,
     *,
@@ -237,7 +241,7 @@ def _check_with_budget(
     per_query_timeout_ms: int,
     stage: str,
 ) -> z3.CheckSatResult:
-    remaining_ms = int((deadline - time.monotonic()) * 1_000)
+    remaining_ms = int((deadline - _now_monotonic()) * 1_000)
     if remaining_ms <= 0:
         raise DecisionTableError(
             f"Z3 solver exceeded total time budget during `{stage}`.",
@@ -452,7 +456,7 @@ def validate_with_z3(
     max_findings: int = MAX_FINDINGS_PER_CATEGORY,
 ) -> ValidationReport:
     """Validate completeness, overlaps/contradictions, and dead rules using Z3 SMT."""
-    deadline = time.monotonic() + (total_timeout_ms / 1_000.0)
+    deadline = _now_monotonic() + (total_timeout_ms / 1_000.0)
     env = _encode_spec(spec)
 
     base_solver = z3.Solver(ctx=env.ctx)
@@ -665,7 +669,7 @@ def generate_z3_test_cases(
     total_timeout_ms: int = DEFAULT_TOTAL_TIMEOUT_MS,
 ) -> tuple[DecisionTestCase, ...]:
     """Deterministically generate representative + boundary test cases using Z3."""
-    deadline = time.monotonic() + (total_timeout_ms / 1_000.0)
+    deadline = _now_monotonic() + (total_timeout_ms / 1_000.0)
     env = _encode_spec(spec)
     boundary_candidates = _collect_numeric_boundary_candidates(spec) if include_boundaries else {}
 
