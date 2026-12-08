@@ -7,10 +7,11 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from http.client import HTTPMessage
 from typing import IO, Protocol, runtime_checkable
 
-from lapis_mata.core.redaction import redact_secrets
+from lapis_mata.core.redaction import redact_secrets, truncate_output
 from lapis_mata.core.review_policy import (
     FindingSeverity,
     ReviewFinding,
@@ -18,19 +19,29 @@ from lapis_mata.core.review_policy import (
     ReviewResult,
     ReviewVerdict,
     TokenUsage,
+    sanitize_untrusted_text,
 )
 from lapis_mata.core.review_prompt import build_adversarial_review_prompt
 
 GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com"
 GEMINI_API_HOST: str = "generativelanguage.googleapis.com"
 DEFAULT_GEMINI_MODEL: str = "gemini-2.5-flash"
+DEFAULT_GEMINI_MAX_OUTPUT_TOKENS: int = 8_192
+MIN_GEMINI_MAX_OUTPUT_TOKENS: int = 256
+MAX_GEMINI_MAX_OUTPUT_TOKENS: int = 65_536
+MAX_GEMINI_THINKING_BUDGET: int = 24_576
 GEMINI_TIMEOUT_SECONDS: float = 60.0
 MAX_GEMINI_TIMEOUT_SECONDS: float = 300.0
 MAX_GEMINI_RESPONSE_BYTES: int = 1_048_576
 MAX_GEMINI_ERROR_BYTES: int = 16_384
+MAX_DIAGNOSTIC_VALUE_CHARS: int = 80
 MAX_STRENGTHS_COUNT: int = 20
 MAX_FINDINGS_COUNT: int = 50
 USER_AGENT: str = "lapis-mata"
+
+_DETERMINISTIC_BLOCK_FINISH_REASONS: frozenset[str] = frozenset(
+    {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST"}
+)
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CODE_FENCE_JSON_RE = re.compile(
@@ -147,16 +158,29 @@ def _validate_base_url(base_url: str, *, allowed_host: str) -> str:
         parsed.scheme.lower() != "https"
         or (parsed.hostname or "").lower() != allowed_host.lower()
         or parsed.port not in (None, 443)
+        or parsed.path not in ("", "/")
         or parsed.username is not None
         or parsed.password is not None
         or bool(parsed.query)
         or bool(parsed.fragment)
     ):
         raise ValueError(
-            f"Review provider `base_url` must use https://{allowed_host} without userinfo, "
-            f"query, fragment, or custom port (got {parsed.scheme}://{parsed.hostname})."
+            f"Review provider `base_url` must use https://{allowed_host} with empty path and "
+            "without userinfo, query, fragment, or custom port "
+            f"(got {parsed.scheme}://{parsed.hostname}{parsed.path})."
         )
     return cleaned
+
+
+def _safe_diagnostic_value(
+    value: object,
+    *,
+    secrets: Iterable[str] = (),
+    max_chars: int = MAX_DIAGNOSTIC_VALUE_CHARS,
+) -> str:
+    raw = sanitize_untrusted_text(repr(value))
+    redacted = redact_secrets(raw, secrets)
+    return truncate_output(redacted, max_chars=max_chars)
 
 
 def _validate_model_name(model: str) -> str:
@@ -187,6 +211,7 @@ def parse_review_response_json(
     model: str,
     diff_truncated: bool = False,
     usage: TokenUsage | None = None,
+    secrets: Iterable[str] = (),
 ) -> ReviewResult:
     """Strictly parse and validate structured JSON output from a review model."""
     candidate_json = _strip_optional_json_fence(raw_text)
@@ -196,8 +221,12 @@ def parse_review_response_json(
     try:
         payload: object = json.loads(candidate_json)
     except json.JSONDecodeError as exc:
+        safe_err = truncate_output(
+            redact_secrets(sanitize_untrusted_text(str(exc)), secrets),
+            max_chars=200,
+        )
         raise ReviewProviderError(
-            f"Review model returned invalid JSON: {exc}",
+            f"Review model returned invalid JSON: {safe_err}",
             retryable=False,
         ) from None
 
@@ -212,8 +241,9 @@ def parse_review_response_json(
         raise ReviewProviderError("Review response missing string `verdict`.", retryable=False)
     verdict = _VERDICT_MAP.get(raw_verdict.strip().upper())
     if verdict is None:
+        safe_verdict = _safe_diagnostic_value(raw_verdict, secrets=secrets)
         raise ReviewProviderError(
-            f"Review response returned unsupported `verdict`: {raw_verdict!r}",
+            f"Review response returned unsupported `verdict`: {safe_verdict}",
             retryable=False,
         )
 
@@ -248,8 +278,9 @@ def parse_review_response_json(
             raise ReviewProviderError(f"Finding #{idx + 1} missing string `severity`.")
         severity = _SEVERITY_MAP.get(raw_sev.strip().lower())
         if severity is None:
+            safe_sev = _safe_diagnostic_value(raw_sev, secrets=secrets)
             raise ReviewProviderError(
-                f"Finding #{idx + 1} returned unsupported `severity`: {raw_sev!r}"
+                f"Finding #{idx + 1} returned unsupported `severity`: {safe_sev}"
             )
 
         title = entry.get("title")
@@ -299,7 +330,11 @@ def parse_review_response_json(
     )
 
 
-def _extract_gemini_text_and_usage(payload: object) -> tuple[str, TokenUsage]:
+def _extract_gemini_text_and_usage(
+    payload: object,
+    *,
+    secrets: Iterable[str] = (),
+) -> tuple[str, TokenUsage]:
     if not isinstance(payload, dict):
         raise ReviewProviderError(
             "Gemini API returned unexpected non-object JSON payload.",
@@ -319,7 +354,13 @@ def _extract_gemini_text_and_usage(payload: object) -> tuple[str, TokenUsage]:
     if not isinstance(candidates, list) or not candidates:
         prompt_feedback = payload.get("promptFeedback")
         if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
-            reason = str(prompt_feedback["blockReason"])
+            reason = truncate_output(
+                redact_secrets(
+                    sanitize_untrusted_text(str(prompt_feedback["blockReason"])),
+                    secrets,
+                ),
+                max_chars=MAX_DIAGNOSTIC_VALUE_CHARS,
+            )
             raise ReviewProviderError(
                 f"Gemini API blocked review prompt (blockReason={reason}).",
                 retryable=False,
@@ -333,11 +374,28 @@ def _extract_gemini_text_and_usage(payload: object) -> tuple[str, TokenUsage]:
     if not isinstance(first, dict):
         raise ReviewProviderError("Gemini API first candidate is not a JSON object.")
 
+    finish_reason = first.get("finishReason")
+    if isinstance(finish_reason, str) and finish_reason not in {"STOP", ""}:
+        if finish_reason == "MAX_TOKENS":
+            raise ReviewProviderError(
+                "Gemini API response was truncated by token limit (finishReason=MAX_TOKENS).",
+                retryable=True,
+            )
+        safe_finish = truncate_output(
+            redact_secrets(sanitize_untrusted_text(finish_reason), secrets),
+            max_chars=MAX_DIAGNOSTIC_VALUE_CHARS,
+        )
+        retryable = finish_reason not in _DETERMINISTIC_BLOCK_FINISH_REASONS
+        raise ReviewProviderError(
+            f"Gemini API terminated response unexpectedly (finishReason={safe_finish}).",
+            retryable=retryable,
+        )
+
     content = first.get("content")
     if not isinstance(content, dict):
-        finish_reason = first.get("finishReason")
+        safe_finish = _safe_diagnostic_value(finish_reason, secrets=secrets)
         raise ReviewProviderError(
-            f"Gemini API candidate missing `content` (finishReason={finish_reason!r}).",
+            f"Gemini API candidate missing `content` (finishReason={safe_finish}).",
             retryable=True,
         )
 
@@ -347,12 +405,19 @@ def _extract_gemini_text_and_usage(payload: object) -> tuple[str, TokenUsage]:
 
     text_chunks: list[str] = []
     for part in parts:
-        if isinstance(part, dict) and isinstance(part.get("text"), str):
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            continue
+        if isinstance(part.get("text"), str):
             text_chunks.append(part["text"])
 
     combined = "".join(text_chunks).strip()
     if not combined:
-        raise ReviewProviderError("Gemini API candidate contained no text parts.", retryable=True)
+        raise ReviewProviderError(
+            "Gemini API candidate contained no non-thought text parts.",
+            retryable=True,
+        )
     return combined, usage
 
 
@@ -367,6 +432,8 @@ class GeminiReviewProvider:
         base_url: str = GEMINI_API_BASE_URL,
         allowed_host: str = GEMINI_API_HOST,
         timeout: float = GEMINI_TIMEOUT_SECONDS,
+        max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+        thinking_budget: int | None = None,
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         cleaned_key = api_key.strip()
@@ -381,11 +448,30 @@ class GeminiReviewProvider:
             raise ValueError(
                 f"`timeout` must be a finite number in (0, {MAX_GEMINI_TIMEOUT_SECONDS}]."
             )
+        if (
+            isinstance(max_output_tokens, bool)
+            or max_output_tokens < MIN_GEMINI_MAX_OUTPUT_TOKENS
+            or max_output_tokens > MAX_GEMINI_MAX_OUTPUT_TOKENS
+        ):
+            raise ValueError(
+                f"`max_output_tokens` must be between {MIN_GEMINI_MAX_OUTPUT_TOKENS} and "
+                f"{MAX_GEMINI_MAX_OUTPUT_TOKENS}."
+            )
+        if thinking_budget is not None and (
+            isinstance(thinking_budget, bool)
+            or thinking_budget < 0
+            or thinking_budget > MAX_GEMINI_THINKING_BUDGET
+        ):
+            raise ValueError(
+                f"`thinking_budget` must be between 0 and {MAX_GEMINI_THINKING_BUDGET}."
+            )
 
         self._api_key = cleaned_key
         self._model = _validate_model_name(model)
         self._base_url = _validate_base_url(base_url, allowed_host=allowed_host)
         self._timeout = float(timeout)
+        self._max_output_tokens = max_output_tokens
+        self._thinking_budget = thinking_budget
         self._opener = opener or urllib.request.build_opener(_RefuseAllRedirectsHandler())
 
     def __repr__(self) -> str:
@@ -407,6 +493,15 @@ class GeminiReviewProvider:
         encoded_model = urllib.parse.quote(self._model, safe="")
         url = f"{self._base_url}/v1beta/models/{encoded_model}:generateContent"
 
+        generation_config: dict[str, object] = {
+            "temperature": 0.1,
+            "maxOutputTokens": self._max_output_tokens,
+            "responseMimeType": "application/json",
+            "responseSchema": _GEMINI_REVIEW_RESPONSE_SCHEMA,
+        }
+        if self._thinking_budget is not None:
+            generation_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
+
         payload: dict[str, object] = {
             "systemInstruction": {
                 "parts": [{"text": built.system_prompt}],
@@ -417,12 +512,7 @@ class GeminiReviewProvider:
                     "parts": [{"text": built.user_prompt}],
                 }
             ],
-            "generationConfig": {
-                "temperature": 0.1,
-                "maxOutputTokens": 4096,
-                "responseMimeType": "application/json",
-                "responseSchema": _GEMINI_REVIEW_RESPONSE_SCHEMA,
-            },
+            "generationConfig": generation_config,
         }
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         http_request = urllib.request.Request(
@@ -471,6 +561,12 @@ class GeminiReviewProvider:
                 f"Gemini API request timed out after {self._timeout:.0f}s.",
                 retryable=True,
             ) from None
+        except OSError as exc:
+            safe_reason = redact_secrets(str(exc), secrets_list).strip()
+            raise ReviewProviderError(
+                f"Gemini API I/O error: {safe_reason}",
+                retryable=True,
+            ) from None
 
         try:
             outer_payload: object = json.loads(raw_response)
@@ -481,11 +577,12 @@ class GeminiReviewProvider:
                 retryable=False,
             ) from None
 
-        model_text, usage = _extract_gemini_text_and_usage(outer_payload)
+        model_text, usage = _extract_gemini_text_and_usage(outer_payload, secrets=secrets_list)
         return parse_review_response_json(
             model_text,
             provider=self.provider_name,
             model=self.model_name,
             diff_truncated=built.diff_truncated,
             usage=usage,
+            secrets=secrets_list,
         )

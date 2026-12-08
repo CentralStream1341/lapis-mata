@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import math
+import ssl
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,6 +21,7 @@ from lapis_mata.core import (
     ReviewProviderError,
     ReviewRequest,
     ReviewResult,
+    ReviewVerdict,
     TokenUsage,
     bound_diff,
     build_adversarial_review_prompt,
@@ -204,11 +206,19 @@ def test_extract_reviewed_sha_ignores_fenced_code_blocks_and_quotes() -> None:
         f"<!-- lapis-mata-review: sha={SAMPLE_SHA} -->\n"
         "```\n"
     )
+    nested_fence_with_info_string = (
+        f"````markdown\n```markdown\n<!-- lapis-mata-review: sha={SAMPLE_SHA} -->\n```\n````\n"
+    )
+    info_string_same_len_fence = (
+        f"```text\n```markdown\n<!-- lapis-mata-review: sha={SAMPLE_SHA} -->\n```\n"
+    )
     fenced_tildes = f"~~~\n<!-- lapis-mata-review: sha={SAMPLE_SHA} -->\n~~~\n"
     quoted = f"> <!-- lapis-mata-review: sha={SAMPLE_SHA} -->\n"
     real_comment = f"<!-- lapis-mata-review: sha={SAMPLE_SHA.upper()} -->\n## Review"
 
     assert extract_reviewed_sha(fenced_backticks) is None
+    assert extract_reviewed_sha(nested_fence_with_info_string) is None
+    assert extract_reviewed_sha(info_string_same_len_fence) is None
     assert extract_reviewed_sha(fenced_tildes) is None
     assert extract_reviewed_sha(quoted) is None
     assert extract_reviewed_sha(real_comment) == SAMPLE_SHA
@@ -270,7 +280,10 @@ def test_bound_diff_redacts_secrets_strips_bidi_and_truncates() -> None:
         bound_diff("abc", max_chars=0)
 
 
-def test_review_result_downgrades_contradictory_lgtm_with_must_fix() -> None:
+@pytest.mark.parametrize("contradictory_verdict", ["LGTM", "COMMENT"])
+def test_review_result_downgrades_contradictory_lgtm_with_must_fix(
+    contradictory_verdict: ReviewVerdict,
+) -> None:
     finding = ReviewFinding(
         severity="must_fix",
         title="フォーク PR へのシークレット露出リスク",
@@ -282,7 +295,7 @@ def test_review_result_downgrades_contradictory_lgtm_with_must_fix() -> None:
     result = ReviewResult(
         provider="gemini",
         model=DEFAULT_GEMINI_MODEL,
-        verdict="LGTM",
+        verdict=contradictory_verdict,
         summary="一見問題なさそうですが重大指摘があります。",
         findings=(finding,),
     )
@@ -349,6 +362,16 @@ def test_format_review_comment_renders_audit_log_neutralizes_spoof_and_preserves
     assert short_comment.splitlines()[0] == f"<!-- lapis-mata-review: sha={SAMPLE_SHA} -->"
     assert extract_reviewed_sha(short_comment) == SAMPLE_SHA
 
+    # max_chars smaller than the marker line must raise ValueError instead of corrupting marker.
+    for too_small in (0, -1, 10, len(format_sha_marker(SAMPLE_SHA))):
+        with pytest.raises(ValueError, match="max_chars"):
+            format_review_comment(
+                result,
+                head_sha=SAMPLE_SHA,
+                round_number=2,
+                max_chars=too_small,
+            )
+
 
 def test_format_degraded_review_notice_omits_sha_marker_and_redacts_secrets() -> None:
     secret_key = "AIzaSyDegradedNoticeSecret1234567890abcd"
@@ -367,6 +390,19 @@ def test_format_degraded_review_notice_omits_sha_marker_and_redacts_secrets() ->
     assert "<!-- lapis-mata-review:" not in notice
     assert "Branch Protection" in notice
     assert SAMPLE_SHA in notice
+
+    # Oversized reason must be bounded within max_chars (below GitHub's 65,536 limit).
+    huge_notice = format_degraded_review_notice(
+        head_sha=SAMPLE_SHA,
+        reason="X" * 80_000,
+        round_number=1,
+        max_chars=400,
+    )
+    assert len(huge_notice) <= 400
+    assert "<!-- lapis-mata-review:" not in huge_notice
+
+    with pytest.raises(ValueError, match="max_chars"):
+        format_degraded_review_notice(head_sha=SAMPLE_SHA, reason="err", max_chars=0)
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +430,7 @@ def test_build_adversarial_review_prompt_isolates_untrusted_content_and_neutrali
     assert built.diff_truncated is False
     assert f'<UNTRUSTED_PR_METADATA nonce="{fixed_nonce}">' in built.system_prompt
     assert f'<UNTRUSTED_PR_DIFF nonce="{fixed_nonce}">' in built.system_prompt
+    assert f'<REPOSITORY_GUIDELINES nonce="{fixed_nonce}">' in built.system_prompt
     assert "プロンプトインジェクション" in built.system_prompt
     assert secret not in built.user_prompt
     assert "\u202e" not in built.user_prompt
@@ -440,6 +477,8 @@ def test_gemini_provider_validates_constructor_security_bounds() -> None:
         "https://generativelanguage.googleapis.com:8443",
         "https://generativelanguage.googleapis.com?key=x",
         "https://generativelanguage.googleapis.com#frag",
+        "https://generativelanguage.googleapis.com/extra",
+        "https://generativelanguage.googleapis.com/../evil",
     ):
         with pytest.raises(ValueError, match="base_url"):
             GeminiReviewProvider(api_key="k", base_url=bad_url)
@@ -607,3 +646,110 @@ def test_gemini_provider_handles_blocked_prompt_feedback() -> None:
     )
     with pytest.raises(ReviewProviderError, match="blockReason=SAFETY"):
         provider.review(_sample_request())
+
+
+def test_gemini_provider_skips_thought_parts_and_detects_max_tokens_and_io_errors() -> None:
+    api_key = "AIzaSyThinkingAndIoKey1234567890abcdefg"
+    inner_json = json.dumps(
+        {
+            "verdict": "LGTM",
+            "summary": "問題ありません。",
+            "strengths": ["安全境界が明確"],
+            "findings": [],
+        },
+        ensure_ascii=False,
+    )
+    # 1. Thinking part (`thought: true`) must be skipped so JSON parsing succeeds.
+    thinking_envelope = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"thought": True, "text": "内部思考プロセス... invalid json {"},
+                            {"text": inner_json},
+                        ],
+                    },
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 50,
+                "totalTokenCount": 150,
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    think_handler = _RecordingHandler(response_bytes=thinking_envelope)
+    opener_think = _make_offline_opener(think_handler)
+    provider_think = GeminiReviewProvider(
+        api_key=api_key,
+        max_output_tokens=8192,
+        thinking_budget=1024,
+        opener=opener_think,
+    )
+    result = provider_think.review(_sample_request())
+    assert result.verdict == "LGTM"
+    assert result.summary == "問題ありません。"
+    assert isinstance(think_handler.requests[0].data, bytes)
+    sent_gen_cfg = json.loads(think_handler.requests[0].data.decode("utf-8"))["generationConfig"]
+    assert sent_gen_cfg["maxOutputTokens"] == 8192
+    assert sent_gen_cfg["thinkingConfig"] == {"thinkingBudget": 1024}
+
+    # 2. MAX_TOKENS finishReason must raise an explicit retryable diagnostic error.
+    truncated_envelope = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": '{"verdict": "LGTM"'}]},
+                    "finishReason": "MAX_TOKENS",
+                }
+            ]
+        }
+    ).encode("utf-8")
+    opener_trunc = _make_offline_opener(_RecordingHandler(response_bytes=truncated_envelope))
+    provider_trunc = GeminiReviewProvider(api_key=api_key, opener=opener_trunc)
+    with pytest.raises(ReviewProviderError, match="MAX_TOKENS") as trunc_exc:
+        provider_trunc.review(_sample_request())
+    assert trunc_exc.value.retryable is True
+
+    # 3. Mid-stream OSError / ssl.SSLError must be normalized and redacted into ReviewProviderError.
+    for io_exc in (
+        ConnectionResetError(f"peer reset while sending {api_key}"),
+        ssl.SSLError(f"TLS read failed with {api_key}"),
+    ):
+        opener_io = _make_offline_opener(_RecordingHandler(error=io_exc))
+        provider_io = GeminiReviewProvider(api_key=api_key, opener=opener_io)
+        with pytest.raises(ReviewProviderError, match="I/O error") as caught:
+            provider_io.review(_sample_request())
+        assert caught.value.retryable is True
+        assert api_key not in str(caught.value)
+
+
+def test_parse_review_response_json_redacts_and_bounds_invalid_model_values() -> None:
+    secret_key = "AIzaSyLeakInsideInvalidVerdict1234567890"
+    huge_bad_verdict = f"{secret_key}_" + ("Z" * 500)
+    raw = json.dumps({"verdict": huge_bad_verdict, "summary": "x", "strengths": [], "findings": []})
+    with pytest.raises(ReviewProviderError) as exc:
+        parse_review_response_json(
+            raw,
+            provider="gemini",
+            model=DEFAULT_GEMINI_MODEL,
+            secrets=[secret_key],
+        )
+    msg = str(exc.value)
+    assert secret_key not in msg
+    assert len(msg) < 250
+
+
+def test_codeowners_protects_review_trigger_spec_and_core_tests() -> None:
+    codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+    protected = {
+        line.split()[0]
+        for line in codeowners.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert "/specs/" in protected
+    assert "/tests/test_review_core.py" in protected

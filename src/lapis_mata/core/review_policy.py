@@ -5,7 +5,7 @@ from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from lapis_mata.core.redaction import redact_secrets
+from lapis_mata.core.redaction import redact_secrets, truncate_output
 
 ReviewAction = Literal["run", "skip"]
 ReviewTriggerReason = Literal[
@@ -28,7 +28,8 @@ MARKER_SUFFIX: str = " -->"
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _SHA_MARKER_LINE_RE = re.compile(r"^<!-- lapis-mata-review: sha=([0-9a-fA-F]{7,40}) -->$")
 _SPOOFED_MARKER_RE = re.compile(r"<!--\s*lapis-mata-review\b", re.IGNORECASE)
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_OPEN_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_CLOSE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 _BIDI_AND_NULL_RE = re.compile(r"[\x00\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 _VERDICT_LABELS: dict[ReviewVerdict, str] = {
@@ -80,6 +81,12 @@ class ReviewFinding:
 
 @dataclass(frozen=True)
 class ReviewRequest:
+    """Input payload for an adversarial PR review round.
+
+    Security contract: ``agents_md`` MUST be loaded from the trusted base branch
+    revision (never the untrusted PR head) so a PR cannot weaken its own rules.
+    """
+
     pr_number: int
     head_sha: str
     base_branch: str
@@ -118,8 +125,11 @@ class ReviewResult:
     usage: TokenUsage = TokenUsage()
 
     def __post_init__(self) -> None:
-        # Fail-safe invariant: never allow LGTM when any must_fix finding exists.
-        if self.verdict == "LGTM" and any(f.severity == "must_fix" for f in self.findings):
+        # Fail-safe invariant: whenever any must_fix finding exists, verdict MUST be
+        # REQUEST_CHANGES (never LGTM or COMMENT).
+        if self.verdict != "REQUEST_CHANGES" and any(
+            f.severity == "must_fix" for f in self.findings
+        ):
             object.__setattr__(self, "verdict", "REQUEST_CHANGES")
 
     @property
@@ -186,20 +196,25 @@ def extract_reviewed_sha(comment_body: str) -> str | None:
     fence_len = 0
 
     for raw_line in comment_body.splitlines():
-        fence_match = _FENCE_RE.match(raw_line)
-        if fence_match:
-            token = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = token[0]
-                fence_len = len(token)
-            elif token[0] == fence_char and len(token) >= fence_len:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            continue
-
-        if in_fence:
+        if not in_fence:
+            open_match = _OPEN_FENCE_RE.match(raw_line)
+            if open_match:
+                token = open_match.group(1)
+                info = open_match.group(2)
+                # CommonMark: backtick fence info strings cannot contain backticks.
+                if token[0] == "~" or "`" not in info:
+                    in_fence = True
+                    fence_char = token[0]
+                    fence_len = len(token)
+                    continue
+        else:
+            close_match = _CLOSE_FENCE_RE.match(raw_line)
+            if close_match:
+                token = close_match.group(1)
+                if token[0] == fence_char and len(token) >= fence_len:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
             continue
 
         match = _SHA_MARKER_LINE_RE.match(raw_line.strip())
@@ -334,6 +349,11 @@ def format_review_comment(
         raise ValueError("`round_number` must be >= 1.")
     normalized_sha = normalize_commit_sha(head_sha)
     marker = format_sha_marker(normalized_sha)
+    min_chars = len(marker) + 1
+    if isinstance(max_chars, bool) or max_chars < min_chars or max_chars > MAX_PR_COMMENT_CHARS:
+        raise ValueError(
+            f"`max_chars` must be between {min_chars} and {MAX_PR_COMMENT_CHARS} (got {max_chars})."
+        )
     short_sha = normalized_sha[:7]
 
     verdict_label = _VERDICT_LABELS[result.verdict]
@@ -405,9 +425,9 @@ def format_review_comment(
 
     trunc_suffix = "\n\n... [コメント上限超過のため末尾を切り詰めました]\n"
     prefix = f"{marker}\n"
-    budget = max(0, max_chars - len(prefix) - len(trunc_suffix))
-    if budget == 0:
-        return f"{marker}\n"[:max_chars]
+    budget = max_chars - len(prefix) - len(trunc_suffix)
+    if budget <= 0:
+        return prefix
     return f"{prefix}{safe_body[:budget]}{trunc_suffix}"
 
 
@@ -417,13 +437,21 @@ def format_degraded_review_notice(
     reason: str,
     round_number: int | None = None,
     secrets: Iterable[str] = (),
+    max_chars: int = MAX_PR_COMMENT_CHARS,
 ) -> str:
     """Format a safe-degradation notice WITHOUT the SHA marker so the commit can be retried."""
+    if isinstance(max_chars, bool) or max_chars < 1 or max_chars > MAX_PR_COMMENT_CHARS:
+        raise ValueError(
+            f"`max_chars` must be between 1 and {MAX_PR_COMMENT_CHARS} (got {max_chars})."
+        )
     normalized_sha = normalize_commit_sha(head_sha)
     short_sha = normalized_sha[:7]
     round_suffix = f"（Round {round_number} 予定）" if round_number is not None else ""
-    safe_reason = _neutralize_marker_spoofing(
-        redact_secrets(sanitize_untrusted_text(reason.strip()), secrets)
+    safe_reason = truncate_output(
+        _neutralize_marker_spoofing(
+            redact_secrets(sanitize_untrusted_text(reason.strip()), secrets)
+        ),
+        max_chars=2_000,
     )
     lines = [
         f"## LapisMata 敵対的レビュー（安全縮退{round_suffix}）",
@@ -435,4 +463,7 @@ def format_degraded_review_notice(
         "- **再試行**: 本コメントには完了マーカーを付与していないため、"
         "環境復旧後に同一コミットを再実行できます。",
     ]
-    return "\n".join(lines) + "\n"
+    full_notice = "\n".join(lines) + "\n"
+    if len(full_notice) <= max_chars:
+        return full_notice
+    return truncate_output(full_notice, max_chars=max_chars)
