@@ -16,6 +16,15 @@ _AUTH_HEADER_RE = re.compile(
     r"(Authorization\s*:\s*(?:Basic|Bearer|token)\s+)\S+",
     re.IGNORECASE,
 )
+_API_KEY_HEADER_RE = re.compile(
+    r"((?:x-goog-api-key|x-api-key)\s*:\s*)\S+",
+    re.IGNORECASE,
+)
+_API_KEY_QUERY_RE = re.compile(
+    r"([?&]key=)[^&\s\"']+",
+    re.IGNORECASE,
+)
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")
 _URL_CRED_RE = re.compile(
     r"(https?://)[^@\s/]+(@(?:github\.com|api\.github\.com))",
     re.IGNORECASE,
@@ -58,8 +67,11 @@ def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
 
     sanitized = _PEM_PRIVATE_KEY_RE.sub(REDACTED_PLACEHOLDER, sanitized)
     sanitized = _AUTH_HEADER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
+    sanitized = _API_KEY_HEADER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
+    sanitized = _API_KEY_QUERY_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", sanitized)
     sanitized = _URL_CRED_RE.sub(rf"\1{REDACTED_PLACEHOLDER}\2", sanitized)
     sanitized = _GITHUB_TOKEN_RE.sub(REDACTED_PLACEHOLDER, sanitized)
+    sanitized = _GOOGLE_API_KEY_RE.sub(REDACTED_PLACEHOLDER, sanitized)
     sanitized = _JWT_RE.sub(REDACTED_PLACEHOLDER, sanitized)
     return sanitized
 

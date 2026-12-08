@@ -92,3 +92,20 @@ def test_truncate_output_handles_head_and_tail_small_budgets() -> None:
     assert truncate_output("abcdef", 10, keep_tail=True) == "abcdef"
     assert truncate_output("abcdef", 3, keep_tail=True) == "def"
     assert truncate_output("abcdef", 3, keep_tail=False) == "abc"
+
+
+def test_redact_secrets_masks_google_api_key_headers_and_query_params() -> None:
+    fake_google_key = "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456"
+    raw = (
+        f"header=x-goog-api-key: {fake_google_key}\n"
+        "other=x-api-key: sk_live_custom_header_value_999\n"
+        f"url=https://generativelanguage.googleapis.com/v1beta/models?key={fake_google_key}&alt=json\n"
+        f"bare={fake_google_key}\n"
+    )
+    cleaned = redact_secrets(raw)
+
+    assert fake_google_key not in cleaned
+    assert "sk_live_custom_header_value_999" not in cleaned
+    assert "x-goog-api-key: [REDACTED]" in cleaned
+    assert "x-api-key: [REDACTED]" in cleaned
+    assert "?key=[REDACTED]&alt=json" in cleaned
