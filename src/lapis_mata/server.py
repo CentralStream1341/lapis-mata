@@ -8,6 +8,12 @@ from lapis_mata import __version__
 from lapis_mata.core import format_error, redact_secrets
 from lapis_mata.core import inspect_workspace as inspect_workspace_core
 from lapis_mata.core import submit_for_review as submit_for_review_core
+from lapis_mata.core import validate_decision_table as validate_decision_table_core
+from lapis_mata.core.decision_table_schema import (
+    DEFAULT_MAX_CASES_PER_RULE,
+    DEFAULT_MAX_TOTAL_CASES,
+    DEFAULT_SOLVER_TIMEOUT_MS,
+)
 
 logger = logging.getLogger("lapis_mata.server")
 
@@ -85,6 +91,41 @@ def submit_for_review(
         return format_error(
             "Unexpected failure while submitting changes for review.",
             "Inspect server stderr logs and workspace state, then retry.",
+            detail=str(exc),
+        )
+
+
+@mcp.tool()
+def validate_decision_table(
+    table_json: str = "",
+    table_path: str = "",
+    cwd: str = "",
+    include_test_cases: bool = True,
+    max_cases_per_rule: int = DEFAULT_MAX_CASES_PER_RULE,
+    max_total_cases: int = DEFAULT_MAX_TOTAL_CASES,
+    solver_timeout_ms: int = DEFAULT_SOLVER_TIMEOUT_MS,
+) -> str:
+    """Validate a declarative decision table JSON for gaps, overlaps, and contradictions."""
+    # Keep string annotations strictly `str` (not `str | None`) so mcp v2's
+    # FuncMetadata.pre_parse_json does not run stdlib json.loads before our strict parser.
+    try:
+        return validate_decision_table_core(
+            table_json=table_json if table_json != "" else None,
+            table_path=table_path if table_path != "" else None,
+            cwd=cwd if cwd != "" else None,
+            include_test_cases=include_test_cases,
+            max_cases_per_rule=max_cases_per_rule,
+            max_total_cases=max_total_cases,
+            solver_timeout_ms=solver_timeout_ms,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in validate_decision_table: %s",
+            redact_secrets(str(exc)),
+        )
+        return format_error(
+            "Unexpected failure while validating decision table.",
+            "Inspect server stderr logs and verify the decision table input.",
             detail=str(exc),
         )
 
