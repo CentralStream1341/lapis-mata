@@ -1,0 +1,132 @@
+name: Reusable Python CI Quality Gate
+
+on:
+  workflow_call:
+    inputs:
+      python_version:
+        description: "Python version installed via uv (e.g. '3.14')"
+        required: false
+        type: string
+        default: "3.14"
+      check_interface:
+        description: "Fixed 1-command verification interface: 'auto', 'poe', or 'make' (no arbitrary shell commands)"
+        required: false
+        type: string
+        default: "auto"
+      working_directory:
+        description: "Repo-relative working directory for Python project (default '.')"
+        required: false
+        type: string
+        default: "."
+      enable_cache:
+        description: "Enable uv cache in astral-sh/setup-uv"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  quality-gate:
+    name: quality-gate
+    concurrency:
+      group: lapis-mata-python-ci-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: ${{ inputs.enable_cache }}
+
+      - name: Validate inputs and run fixed quality gate
+        env:
+          PYTHON_VERSION: ${{ inputs.python_version }}
+          CHECK_INTERFACE: ${{ inputs.check_interface }}
+          WORKING_DIR: ${{ inputs.working_directory }}
+          LAPIS_MATA_CHECK_ACTIVE: "1"
+        run: |
+          set -euo pipefail
+          if [[ ! "$PYTHON_VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+            echo "ERROR: Invalid python_version: $PYTHON_VERSION" >&2
+            exit 2
+          fi
+          case "$CHECK_INTERFACE" in
+            auto|poe|make) ;;
+            *)
+              echo "ERROR: check_interface must be 'auto', 'poe', or 'make' (got: $CHECK_INTERFACE)" >&2
+              exit 2
+              ;;
+          esac
+          if [[ "$WORKING_DIR" == /* ]] || [[ ! "$WORKING_DIR" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "/$WORKING_DIR/" == *"/../"* ]]; then
+            echo "ERROR: working_directory must be a safe repo-relative path (got: $WORKING_DIR)" >&2
+            exit 2
+          fi
+          if [ ! -d "$WORKING_DIR" ]; then
+            echo "ERROR: working_directory does not exist: $WORKING_DIR" >&2
+            exit 2
+          fi
+
+          uv python install "$PYTHON_VERSION"
+          uv --directory "$WORKING_DIR" sync --locked
+
+          RESOLVED_INTERFACE="$(uv run --no-project --python "$PYTHON_VERSION" python - <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          repo_dir = Path(os.environ["WORKING_DIR"]).resolve()
+          requested = os.environ["CHECK_INTERFACE"]
+
+          def has_poe_check() -> bool:
+              pyproject = repo_dir / "pyproject.toml"
+              if not pyproject.is_file():
+                  return False
+              data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+              tool = data.get("tool")
+              poe = tool.get("poe") if isinstance(tool, dict) else None
+              tasks = poe.get("tasks") if isinstance(poe, dict) else None
+              return isinstance(tasks, dict) and "check" in tasks
+
+          def has_make_check() -> bool:
+              makefile = repo_dir / "Makefile"
+              if not makefile.is_file():
+                  return False
+              pat = re.compile(r"^check\s*:(?!=)")
+              return any(pat.match(line) for line in makefile.read_text(encoding="utf-8").splitlines())
+
+          if requested == "poe":
+              if not has_poe_check():
+                  sys.stderr.write("ERROR: check_interface='poe' requested, but [tool.poe.tasks].check not found.\n")
+                  sys.exit(2)
+              sys.stdout.write("poe")
+          elif requested == "make":
+              if not has_make_check():
+                  sys.stderr.write("ERROR: check_interface='make' requested, but Makefile check target not found.\n")
+                  sys.exit(2)
+              sys.stdout.write("make")
+          elif has_poe_check():
+              sys.stdout.write("poe")
+          elif has_make_check():
+              sys.stdout.write("make")
+          else:
+              sys.stderr.write("ERROR: No supported 1-command check interface (poe or make) found.\n")
+              sys.exit(2)
+          PY
+          )"
+
+          if [ "$RESOLVED_INTERFACE" = "poe" ]; then
+            uv --directory "$WORKING_DIR" run poe check
+          elif [ "$RESOLVED_INTERFACE" = "make" ]; then
+            make -C "$WORKING_DIR" check
+          else
+            echo "ERROR: Unexpected resolved check interface: $RESOLVED_INTERFACE" >&2
+            exit 2
+          fi

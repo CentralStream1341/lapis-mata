@@ -6,6 +6,7 @@
 /.agents/                       @CentralStream1341
 /.devcontainer/                 @CentralStream1341
 /specs/                         @CentralStream1341
+/docs/template-repo/            @CentralStream1341
 /typings/                       @CentralStream1341
 
 # Architectural, security, and guard tests
@@ -18,3 +19,4 @@
 /tests/test_phase4_rubedo_governance.py   @CentralStream1341
 /tests/test_review_core.py                @CentralStream1341
 /tests/test_review_workflow.py            @CentralStream1341
+/tests/test_reusable_ci.py                @CentralStream1341

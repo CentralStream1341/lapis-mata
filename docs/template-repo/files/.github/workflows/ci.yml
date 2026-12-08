@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+  push:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-gate:
+    uses: CentralStream1341/lapis-mata/.github/workflows/reusable-python-ci.yml@<LAPIS_MATA_CORE_REF>
+    with:
+      python_version: "3.14"
+      check_interface: "auto"
+      enable_cache: true
+
+  cheat-guard:
+    if: github.event_name == 'pull_request'
+    uses: CentralStream1341/lapis-mata/.github/workflows/reusable-cheat-guard.yml@<LAPIS_MATA_CORE_REF>
+    with:
+      core_ref: "<LAPIS_MATA_CORE_REF>"
+
+  ci:
+    name: ci
+    if: always()
+    needs:
+      - quality-gate
+      - cheat-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate required CI gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          QUALITY_GATE_RESULT: ${{ needs.quality-gate.result }}
+          CHEAT_GUARD_RESULT: ${{ needs.cheat-guard.result }}
+        run: |
+          set -euo pipefail
+          if [ "$QUALITY_GATE_RESULT" != "success" ]; then
+            echo "ERROR: quality-gate did not succeed (result=$QUALITY_GATE_RESULT)." >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$CHEAT_GUARD_RESULT" != "success" ]; then
+              echo "ERROR: cheat-guard must succeed on pull_request (result=$CHEAT_GUARD_RESULT)." >&2
+              exit 1
+            fi
+          else
+            if [ "$CHEAT_GUARD_RESULT" != "success" ] && [ "$CHEAT_GUARD_RESULT" != "skipped" ]; then
+              echo "ERROR: cheat-guard failed on $EVENT_NAME (result=$CHEAT_GUARD_RESULT)." >&2
+              exit 1
+            fi
+          fi
+          echo "CI gate PASSED (event=$EVENT_NAME, quality-gate=$QUALITY_GATE_RESULT, cheat-guard=$CHEAT_GUARD_RESULT)."

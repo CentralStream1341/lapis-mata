@@ -1,0 +1,75 @@
+name: Reusable PR Cheat-Diff Guard
+
+on:
+  workflow_call:
+    inputs:
+      core_ref:
+        description: >-
+          Pinned tag or commit SHA of LapisMata Core to execute check_pr_diff.py from
+          (required; never falls back to a floating branch and never executes target PR code).
+        required: true
+        type: string
+      core_repository:
+        description: "LapisMata Core repository (`owner/repo`) hosting .github/scripts/check_pr_diff.py"
+        required: false
+        type: string
+        default: "CentralStream1341/lapis-mata"
+      python_version:
+        description: "Python version installed via uv to run check_pr_diff.py (stdlib only)"
+        required: false
+        type: string
+        default: "3.14"
+
+permissions:
+  contents: read
+
+jobs:
+  cheat-guard:
+    name: cheat-guard
+    if: github.event_name == 'pull_request'
+    concurrency:
+      group: >-
+        lapis-mata-cheat-guard-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout target PR repository (read-only Git objects)
+        uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout trusted LapisMata Core at pinned core_ref
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repository }}
+          ref: ${{ inputs.core_ref }}
+          path: lapis-mata-core
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Run trusted PR cheat-diff guard
+        env:
+          PYTHON_VERSION: ${{ inputs.python_version }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PYTHON_VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+            echo "ERROR: Invalid python_version: $PYTHON_VERSION" >&2
+            exit 2
+          fi
+          CORE_SCRIPT="$GITHUB_WORKSPACE/lapis-mata-core/.github/scripts/check_pr_diff.py"
+          if [ ! -f "$CORE_SCRIPT" ]; then
+            echo "ERROR: check_pr_diff.py not found at pinned core_ref." >&2
+            exit 2
+          fi
+          uv python install "$PYTHON_VERSION"
+          uv run --no-project --python "$PYTHON_VERSION" python "$CORE_SCRIPT" \
+            --repo-root "$GITHUB_WORKSPACE/target-repo"
