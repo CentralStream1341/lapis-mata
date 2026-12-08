@@ -1,0 +1,118 @@
+name: 機能仕様（Non-Goals & デシジョンテーブル）
+description: 散文を排し、Non-Goals・宣言的デシジョンテーブル・A/B論点で仕様を確定するためのテンプレート
+title: "[Spec] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 仕様起票ルール（Phase 3: 入口の機械化）
+        - 長文の散文は禁止し、**目的・Non-Goals・確定済みデシジョンテーブル（JSON）・未決論点（A/B案）**で構造化してください。
+        - 条件分岐を含む仕様は、LapisMata MCP の `validate_decision_table` で空白・矛盾ゼロ（`Status: PASS`）を確認してから実装へ進みます。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 目的・ゴール
+      description: 達成したい結果を 1〜3 行で簡潔に記述してください。
+      placeholder: |
+        例: 権限とリトライ回数に応じたリクエスト許可判定ロジックを追加し、境界条件を単体テストで固定する。
+    validations:
+      required: true
+
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals（やらないこと）
+      description: AI の過剰実装やスコープ外ファイルへの介入を防ぐため、今回の Issue で対象外とする事項を箇条書きで明記してください。
+      placeholder: |
+        - 既存 API のレスポンス形式変更は行わない
+        - 外部サービス連携・メトリクス収集の追加は行わない
+        - Phase 4 機能（CI 自動レビュー等）の先回り実装は行わない
+    validations:
+      required: true
+
+  - type: textarea
+    id: decision_table
+    attributes:
+      label: 確定済みデシジョンテーブル（JSON）
+      description: |
+        条件分岐がある場合は `validate_decision_table` 互換の宣言的 JSON を記述してください（`match_policy`: `"exclusive"` または `"first_match"`）。条件分岐がない変更は空欄で構いません。
+      render: json
+      placeholder: |
+        {
+          "name": "example_feature_decision",
+          "match_policy": "exclusive",
+          "variables": {
+            "is_active": { "type": "bool" },
+            "role": { "type": "enum", "values": ["admin", "member"] },
+            "retry_count": { "type": "int", "min": 0, "max": 3 }
+          },
+          "rules": [
+            {
+              "id": "R1_inactive",
+              "when": { "is_active": { "eq": false } },
+              "then": { "action": "reject" }
+            },
+            {
+              "id": "R2_active_admin",
+              "when": { "is_active": { "eq": true }, "role": { "eq": "admin" } },
+              "then": { "action": "allow" }
+            },
+            {
+              "id": "R3_active_member_ok",
+              "when": {
+                "is_active": { "eq": true },
+                "role": { "eq": "member" },
+                "retry_count": { "lte": 2 }
+              },
+              "then": { "action": "allow" }
+            },
+            {
+              "id": "R4_active_member_limit",
+              "when": {
+                "is_active": { "eq": true },
+                "role": { "eq": "member" },
+                "retry_count": { "eq": 3 }
+              },
+              "then": { "action": "throttle" }
+            }
+          ]
+        }
+    validations:
+      required: false
+
+  - type: textarea
+    id: open_questions
+    attributes:
+      label: 未決論点・空白リスト（A/B案＋推奨案）
+      description: 人間の意思決定が必要な空白・曖昧さがあれば、選択肢と推奨案を構造化して記載してください（確定済みなら空欄可）。
+      placeholder: |
+        - Q1: <論点>
+          - 案A（推奨）: <選択肢と根拠>
+          - 案B: <代替案とトレードオフ>
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: 完了条件（Acceptance Criteria）
+      description: マージ前に満たすべき検証可能な条件をタスクリストで記述してください。
+      value: |
+        - [ ] 条件分岐がある場合、`validate_decision_table` が `Status: PASS` であること
+        - [ ] Non-Goals に記載したスコープ外要素へ変更が波及していないこと
+        - [ ] 仕様に対応するテスト（可能な限りパラメータ化テスト）を追加したこと
+        - [ ] `uv run poe check` が終了コード `0` で通過すること
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: entry_checklist
+    attributes:
+      label: 起票前チェック
+      description: Issue 作成前に以下を確認してください。
+      options:
+        - label: Non-Goals（やらないこと）を明記した
+          required: true
+        - label: 長文の散文ではなく、構造化形式（デシジョンテーブルまたは A/B 論点）で整理した
+          required: true

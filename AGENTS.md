@@ -1,31 +1,31 @@
-# LapisMata Development Rules
+# LapisMata 開発規約
 
-## Current Phase & Scope
-- Current Phase: **Phase 3 (Citrinitas — Awakening of Intellect / Mechanized Entry)**.
-- In scope: `validate_decision_table` MCP tool (declarative JSON schema, discrete Cartesian product + `z3-solver` SMT gap/overlap/contradiction/shadowed-rule detection, DoS/timeout/path safety boundaries, and `pytest.mark.parametrize`-ready test case generation), Non-Goals GitHub Issue Forms (`.github/ISSUE_TEMPLATE/`), and the main dev-agent persona/workflow Skill (`.agents/skills/`).
-- `.agents/docs/` describes the long-term roadmap (Phases 1–4). Do NOT proactively implement Phase 4 or out-of-scope features (automated AI PR adversarial review in GitHub Actions, `on-loop-core` / `on-loop-template` split, Langfuse / metrics telemetry, generic GitHub API read/write wrappers, arbitrary check-command runners, force push, auto-merge) unless explicitly instructed.
-- Phase transition rule: Update `Current Phase` and this scope section in the first commit of a new phase branch (e.g. `phase/rubedo`).
+## 現在のフェーズとスコープ
+- 現在のフェーズ: **Phase 3（Citrinitas — 知性の覚醒 / 入口の機械化）**。
+- スコープ内: `validate_decision_table` MCP ツール（宣言的 JSON スキーマ、離散直積＋`z3-solver` SMT による空白・重複・矛盾・到達不能ルール検知、DoS・タイムアウト・パス安全性境界、`pytest.mark.parametrize` 連携用テストケース生成）、Non-Goals 入り GitHub Issue Forms（`.github/ISSUE_TEMPLATE/`）、およびメイン開発エージェント用ペルソナ／ワークフロー Skill（`.agents/skills/`）。
+- `.agents/docs/` は長期ロードマップ（Phase 1〜4）を記述している。明示的な指示がない限り、Phase 4 やスコープ外機能（GitHub Actions 上での AI PR 敵対的レビュー自動化、`on-loop-core` / `on-loop-template` 分離、Langfuse / メトリクス収集、汎用 GitHub API 読み書きラッパー、任意検証コマンド実行ランナー、force push、auto-merge）を先回り実装してはならない。
+- フェーズ移行ルール: 新フェーズ用ブランチ（例: `phase/rubedo`）の最初のコミットで「現在のフェーズ」と本スコープ節を更新すること。
 
-## Naming
-- Brand/docs: `LapisMata` | Repository/CLI: `lapis-mata` | Python package: `lapis_mata`.
+## 命名規則
+- ブランド／ドキュメント: `LapisMata` | リポジトリ／CLI: `lapis-mata` | Python パッケージ: `lapis_mata`。
 
-## Architecture Boundaries
-- `src/lapis_mata/server.py`: MCP I/O boundary, tool registration, and `stderr` logging setup only.
-- `src/lapis_mata/core/`: Pure domain/tool logic. Must NOT import `mcp` or `lapis_mata.server` (enforced by `import-linter`).
-- Keep `mcp` v2 (`mcp.server.mcpserver.MCPServer`); do not switch to v1 `FastMCP`.
+## アーキテクチャ境界
+- `src/lapis_mata/server.py`: MCP I/O 境界、ツール登録、`stderr` ロギング設定のみを担当する。
+- `src/lapis_mata/core/`: 純粋なドメイン／ツールロジック。`mcp` および `lapis_mata.server` を import してはならない（`import-linter` で強制）。
+- `mcp` v2（`mcp.server.mcpserver.MCPServer`）を維持すること。v1 `FastMCP` へ切り替えてはならない。
 
-## MCP Runtime Rules (`src/lapis_mata/`)
-- Never write to `stdout`: forbid `print()`, `sys.stdout` / `sys.__stdout__`, `os.write`, `os.fdopen`, `open(1, ...)` / `io.open(1, ...)`, wildcard `from <sensitive> import *`, and `getattr()` on `sys`/`os`/`subprocess`/`asyncio`/`builtins`. Emit logs only via `logging` routed to `sys.stderr`.
-- Never execute dynamic code (`eval()`, `exec()`, `compile()`, `__import__()`): accept only validated declarative schemas, enforce size/nesting/Cartesian/solver-timeout/result-count caps, and reject out-of-workspace, symlink, special-file, or secret-file paths.
-- Never crash the server on validation or tool execution failure: return a plain string starting with `ERROR:` that states the cause and preserves a `Next step:` action even when truncated.
-- For subprocesses, call `subprocess.run(...)` directly (forbid aliasing/rebinding `subprocess.run`, `**kwargs` unpacking, `Popen`, `call`, `check_call`, `check_output`, `os.system`, `os.popen`, `os.spawn*`, `os.exec*`, `asyncio.create_subprocess_*`). Always pass `shell=False` (or omit `shell`), explicit non-`None` `cwd`, explicit non-`None` `timeout`, and `capture_output=True` (or `stdout=subprocess.PIPE`/`DEVNULL`). For read-only Git commands, include `--no-optional-locks`. Cap returned output length to prevent context overflow.
-- Never leak credentials (tokens, private keys, `Authorization` headers) into tool outputs, exceptions, or `stderr` logs; sanitize all external outputs through `redact_secrets()`.
-- Scrub credential and Git-auth environment variables (`LAPIS_MATA_*`, `GH_TOKEN`, `GITHUB_TOKEN`, `GIT_CONFIG_*`, `GIT_ASKPASS`, `SSH_ASKPASS`) from verification-command subprocesses, and set `LAPIS_MATA_CHECK_ACTIVE=1` to block recursive `submit_for_review` invocation.
-- Never mutate `.git/config` remote URLs, never embed tokens in URLs or command arguments, never force-push (`--force` / `--force-with-lease`), and reject direct writes on protected branches (`main`, `master`, `develop`).
+## MCP ランタイム規約（`src/lapis_mata/`）
+- `stdout` への出力を一切禁止する: `print()`、`sys.stdout` / `sys.__stdout__`、`os.write`、`os.fdopen`、`open(1, ...)` / `io.open(1, ...)`、`from <sensitive> import *` によるワイルドカード import、および `sys` / `os` / `subprocess` / `asyncio` / `builtins` に対する `getattr()` を禁止する。ログは `sys.stderr` へルーティングされた `logging` のみで出力すること。
+- 動的コード実行（`eval()`、`exec()`、`compile()`、`__import__()`）を禁止する: 検証済みの宣言的スキーマのみを受理し、サイズ・ネスト深度・直積規模・ソルバータイムアウト・結果件数の上限を強制し、ワークスペース外・シンボリックリンク・特殊ファイル・機密ファイルパスを拒否すること。
+- バリデーション失敗やツール実行失敗でサーバーをクラッシュさせてはならない: 原因を明示し、出力切り詰め時にも `Next step:` アクションが欠落しない `ERROR:` 始まりのプレーン文字列を返すこと。
+- サブプロセス実行は `subprocess.run(...)` を直接呼び出すこと（`subprocess.run` のエイリアス・再束縛、`**kwargs` 展開、`Popen`、`call`、`check_call`、`check_output`、`os.system`、`os.popen`、`os.spawn*`、`os.exec*`、`asyncio.create_subprocess_*` を禁止）。常に `shell=False`（または `shell` 省略）、非 `None` の明示的 `cwd`、非 `None` の明示的 `timeout`、および `capture_output=True`（または `stdout=subprocess.PIPE` / `DEVNULL`）を指定すること。読み取り専用 Git コマンドには `--no-optional-locks` を付与し、返却出力長に上限を設けてコンテキスト溢れを防ぐこと。
+- 認証情報（トークン、秘密鍵、`Authorization` ヘッダー）をツール出力・例外・`stderr` ログへ漏洩させてはならない。すべての外部出力は `redact_secrets()` を通して無害化すること。
+- 検証コマンドのサブプロセスからは認証情報および Git 認証環境変数（`LAPIS_MATA_*`、`GH_TOKEN`、`GITHUB_TOKEN`、`GIT_CONFIG_*`、`GIT_ASKPASS`、`SSH_ASKPASS`）を除去し、`LAPIS_MATA_CHECK_ACTIVE=1` を設定して `submit_for_review` の再帰呼び出しを遮断すること。
+- `.git/config` のリモート URL を書き換えてはならず、URL やコマンド引数にトークンを埋め込んではならず、force-push（`--force` / `--force-with-lease`）を禁止し、保護ブランチ（`main`、`master`、`develop`）への直接書き込みを拒否すること。
 
-## Verification & Quality Gates
-- AI agents must not run raw `git` or `gh` commands (blocked by the `PreToolUse` hook); use `inspect_workspace` and `submit_for_review` instead, and ask the human for branch creation, switching, deletion, or merges.
-- PR titles and bodies targeting `develop` MUST be written in Japanese (Squash Merge workflow; cut a fresh feature branch from latest `develop` per PR).
-- Never delete or weaken existing tests. Never add `# noqa` or `# type: ignore` suppressions on your own; if truly unavoidable, stop and request human approval first (approved suppressions must specify an explicit rule/error code, inline rationale, and a `CODEOWNERS`-reviewed entry in `.github/cheat_guard_allowlist.toml`).
-- Write tests for new behavior (use `tmp_path` for filesystem/Git tests; resolve the `lapis-mata` CLI via `Path(sys.executable).parent / "lapis-mata"` rather than hardcoded absolute paths).
-- Mandatory completion gate: run `uv run poe check` and verify exit code `0` (`ruff`, `ruff format`, `mypy --strict`, `lint-imports`, `pytest`) before reporting completion.
+## 検証と品質ゲート
+- AI エージェントは生の `git` / `gh` コマンドを実行してはならない（`PreToolUse` フックで遮断）。代わりに `inspect_workspace` と `submit_for_review` を使用し、ブランチの作成・切り替え・削除・マージは人間に依頼すること。
+- `develop` 宛ての PR タイトル・本文は**必ず日本語**で記述すること（Squash Merge 運用。PR ごとに最新 `develop` から新しいフィーチャーブランチを作成する）。
+- 既存テストを削除・弱体化してはならない。独断で `# noqa` や `# type: ignore` 抑制コメントを追加してはならない。真にやむを得ない場合は作業を止めて人間の承認を先に得ること（承認済みの抑制には明示的なルール／エラーコード、インライン理由、および `CODEOWNERS` レビュー済みの `.github/cheat_guard_allowlist.toml` エントリが必須）。
+- 新規挙動にはテストを書くこと（ファイルシステム／Git テストには `tmp_path` を使用し、`lapis-mata` CLI はハードコードされた絶対パスではなく `Path(sys.executable).parent / "lapis-mata"` で解決すること）。
+- 完了必須ゲート: 完了報告前に `uv run poe check` を実行し、終了コード `0`（`ruff`、`ruff format`、`mypy --strict`、`lint-imports`、`pytest`）を確認すること。
