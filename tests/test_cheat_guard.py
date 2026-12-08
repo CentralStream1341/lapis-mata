@@ -486,3 +486,28 @@ def test_cli_entrypoint_via_env_and_missing_args(tmp_path: Path) -> None:
     )
     assert missing_proc.returncode == 2
     assert "ERROR:" in missing_proc.stderr
+
+
+def test_typings_stub_files_are_monitored_for_suppressions(tmp_path: Path) -> None:
+    repo = tmp_path / "typings-stub-repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/typings")
+
+    stub_file = repo / "typings" / "sample" / "__init__.pyi"
+    stub_file.parent.mkdir(parents=True)
+    stub_file.write_text("def solve(x: int) -> bool: ...\n", encoding="utf-8")
+    clean_sha = _commit_all(repo, "add clean stub")
+
+    clean_result = guard.check_pr_diff(repo, base_sha, clean_sha)
+    assert clean_result.violations == []
+
+    stub_file.write_text(
+        "def solve(x: int) -> bool: ...  # type: ignore[misc]\n",
+        encoding="utf-8",
+    )
+    bad_sha = _commit_all(repo, "add suppression in stub")
+
+    bad_result = guard.check_pr_diff(repo, base_sha, bad_sha)
+    assert len(bad_result.violations) == 1
+    assert "typings/sample/__init__.pyi" in bad_result.violations[0]
+    assert "misc" in bad_result.violations[0]

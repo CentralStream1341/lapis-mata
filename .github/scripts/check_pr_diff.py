@@ -27,6 +27,7 @@ ALLOWLIST_REL_PATH: str = ".github/cheat_guard_allowlist.toml"
 MONITORED_PYTHON_PREFIXES: tuple[str, ...] = (
     "src/",
     "tests/",
+    "typings/",
     ".agents/scripts/",
     ".github/scripts/",
 )
@@ -284,7 +285,7 @@ def _added_lines_for_pair(
 
 
 def _is_monitored_python(rel_path: str) -> bool:
-    return rel_path.endswith(".py") and rel_path.startswith(MONITORED_PYTHON_PREFIXES)
+    return rel_path.endswith((".py", ".pyi")) and rel_path.startswith(MONITORED_PYTHON_PREFIXES)
 
 
 def _is_test_python(rel_path: str) -> bool:

@@ -5,6 +5,7 @@
 /.github/                       @CentralStream1341
 /.agents/                       @CentralStream1341
 /.devcontainer/                 @CentralStream1341
+/typings/                       @CentralStream1341
 
 # Architectural, security, and guard tests
 /tests/test_architecture.py     @CentralStream1341
