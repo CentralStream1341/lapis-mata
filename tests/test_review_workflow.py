@@ -15,6 +15,7 @@ from types import ModuleType
 import pytest
 
 from lapis_mata.core import (
+    DEFAULT_GEMINI_MODEL,
     ReviewCommentRecord,
     ReviewFinding,
     ReviewProviderError,
@@ -256,6 +257,7 @@ def test_reusable_adversarial_review_workflow_enforces_security_boundaries() -> 
     assert "required: true" in content
     assert "|| 'main'" not in content
     assert 'CORE_DIR="$GITHUB_WORKSPACE/target-repo"' not in content
+    assert f'default: "{DEFAULT_GEMINI_MODEL}"' in content
 
     # Every checkout step must disable credential persistence.
     checkout_count = content.count("uses: actions/checkout@")

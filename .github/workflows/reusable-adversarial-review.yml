@@ -18,7 +18,7 @@ on:
         description: "Gemini model name used by GeminiReviewProvider"
         required: false
         type: string
-        default: "gemini-2.5-flash"
+        default: "gemini-3.8-flash"
       max_diff_chars:
         description: "Maximum unified diff character count sent to the review provider"
         required: false

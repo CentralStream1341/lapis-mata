@@ -490,6 +490,13 @@ def test_gemini_provider_validates_constructor_security_bounds() -> None:
     with pytest.raises(ValueError, match="timeout"):
         GeminiReviewProvider(api_key="k", timeout=True)
 
+    for bad_temp in (-0.1, 2.1, math.nan, math.inf):
+        with pytest.raises(ValueError, match="temperature"):
+            GeminiReviewProvider(api_key="k", temperature=bad_temp)
+
+    with pytest.raises(ValueError, match="temperature"):
+        GeminiReviewProvider(api_key="k", temperature=True)
+
 
 def test_gemini_provider_sends_header_auth_and_parses_structured_review() -> None:
     api_key = "AIzaSyValidHeaderAuthKey1234567890abcdef"
@@ -514,13 +521,14 @@ def test_gemini_provider_sends_header_auth_and_parses_structured_review() -> Non
     handler = _RecordingHandler(response_bytes=_make_gemini_envelope(inner_json))
     opener = _make_offline_opener(handler)
 
-    provider = GeminiReviewProvider(api_key=api_key, model="gemini-2.5-flash", opener=opener)
+    provider = GeminiReviewProvider(api_key=api_key, opener=opener)
     result = provider.review(_sample_request())
 
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
     assert len(handler.requests) == 1
     sent = handler.requests[0]
     assert sent.full_url == (
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
     )
     assert api_key not in sent.full_url
     assert sent.get_header("X-goog-api-key") == api_key
@@ -529,11 +537,12 @@ def test_gemini_provider_sends_header_auth_and_parses_structured_review() -> Non
     assert isinstance(sent.data, bytes)
     sent_payload = json.loads(sent.data.decode("utf-8"))
     assert sent_payload["generationConfig"]["responseMimeType"] == "application/json"
+    assert "temperature" not in sent_payload["generationConfig"]
     assert "systemInstruction" in sent_payload
     assert sent_payload["contents"][0]["role"] == "user"
 
     assert result.provider == "gemini"
-    assert result.model == "gemini-2.5-flash"
+    assert result.model == "gemini-3.8-flash"
     assert result.verdict == "LGTM"
     assert result.usage == TokenUsage(input_tokens=120, output_tokens=80, total_tokens=200)
     assert len(result.optional_findings) == 1
@@ -688,6 +697,7 @@ def test_gemini_provider_skips_thought_parts_and_detects_max_tokens_and_io_error
         api_key=api_key,
         max_output_tokens=8192,
         thinking_budget=1024,
+        temperature=0.2,
         opener=opener_think,
     )
     result = provider_think.review(_sample_request())
@@ -697,6 +707,7 @@ def test_gemini_provider_skips_thought_parts_and_detects_max_tokens_and_io_error
     sent_gen_cfg = json.loads(think_handler.requests[0].data.decode("utf-8"))["generationConfig"]
     assert sent_gen_cfg["maxOutputTokens"] == 8192
     assert sent_gen_cfg["thinkingConfig"] == {"thinkingBudget": 1024}
+    assert sent_gen_cfg["temperature"] == 0.2
 
     # 2. MAX_TOKENS finishReason must raise an explicit retryable diagnostic error.
     truncated_envelope = json.dumps(

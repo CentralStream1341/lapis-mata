@@ -25,7 +25,7 @@ from lapis_mata.core.review_prompt import build_adversarial_review_prompt
 
 GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com"
 GEMINI_API_HOST: str = "generativelanguage.googleapis.com"
-DEFAULT_GEMINI_MODEL: str = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
 DEFAULT_GEMINI_MAX_OUTPUT_TOKENS: int = 8_192
 MIN_GEMINI_MAX_OUTPUT_TOKENS: int = 256
 MAX_GEMINI_MAX_OUTPUT_TOKENS: int = 65_536
@@ -434,6 +434,7 @@ class GeminiReviewProvider:
         timeout: float = GEMINI_TIMEOUT_SECONDS,
         max_output_tokens: int = DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
         thinking_budget: int | None = None,
+        temperature: float | None = None,
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         cleaned_key = api_key.strip()
@@ -465,6 +466,13 @@ class GeminiReviewProvider:
             raise ValueError(
                 f"`thinking_budget` must be between 0 and {MAX_GEMINI_THINKING_BUDGET}."
             )
+        if temperature is not None and (
+            isinstance(temperature, bool)
+            or not math.isfinite(temperature)
+            or temperature < 0.0
+            or temperature > 2.0
+        ):
+            raise ValueError("`temperature` must be a finite number in [0.0, 2.0].")
 
         self._api_key = cleaned_key
         self._model = _validate_model_name(model)
@@ -472,6 +480,7 @@ class GeminiReviewProvider:
         self._timeout = float(timeout)
         self._max_output_tokens = max_output_tokens
         self._thinking_budget = thinking_budget
+        self._temperature = float(temperature) if temperature is not None else None
         self._opener = opener or urllib.request.build_opener(_RefuseAllRedirectsHandler())
 
     def __repr__(self) -> str:
@@ -494,11 +503,12 @@ class GeminiReviewProvider:
         url = f"{self._base_url}/v1beta/models/{encoded_model}:generateContent"
 
         generation_config: dict[str, object] = {
-            "temperature": 0.1,
             "maxOutputTokens": self._max_output_tokens,
             "responseMimeType": "application/json",
             "responseSchema": _GEMINI_REVIEW_RESPONSE_SCHEMA,
         }
+        if self._temperature is not None:
+            generation_config["temperature"] = self._temperature
         if self._thinking_budget is not None:
             generation_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
 
