@@ -16,7 +16,13 @@ from mcp.types import TextContent
 from lapis_mata import __version__
 from lapis_mata import server as server_module
 from lapis_mata.core import MAX_OUTPUT_CHARS
-from lapis_mata.server import ensure_stderr_logging, inspect_workspace, ping, submit_for_review
+from lapis_mata.server import (
+    ensure_stderr_logging,
+    inspect_workspace,
+    ping,
+    submit_for_review,
+    validate_decision_table,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -354,3 +360,312 @@ def test_mcp_cli_stdio_handshake_tools_and_stderr_isolation(tmp_path: Path) -> N
     stderr_content = errlog_path.read_text(encoding="utf-8")
     startup_marker = f"Starting lapis-mata MCP server v{__version__}"
     assert stderr_content.count(startup_marker) == 1
+
+
+def test_validate_decision_table_tool_redacts_secrets_on_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    leaked_token = "ghp_unexpected_decision_table_secret_12345"
+
+    def _boom(**_kwargs: object) -> str:
+        raise RuntimeError(f"boom with token={leaked_token}")
+
+    monkeypatch.setattr(server_module, "validate_decision_table_core", _boom)
+
+    with caplog.at_level(logging.ERROR, logger="lapis_mata.server"):
+        result = validate_decision_table(table_json="{}")
+
+    assert len(result) <= MAX_OUTPUT_CHARS
+    assert result.startswith("ERROR:")
+    assert leaked_token not in result
+    assert "[REDACTED]" in result
+    assert "Next step:" in result
+    assert leaked_token not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+
+def test_mcp_cli_raw_stdout_with_validate_decision_table_z3_paths(tmp_path: Path) -> None:
+    workspace = tmp_path / "dt-workspace"
+    workspace.mkdir()
+    pass_table = {
+        "name": "pricing_z3",
+        "match_policy": "exclusive",
+        "variables": {
+            "age": {"type": "int", "min": 0, "max": 120},
+            "score": {"type": "real", "min": 0, "max": 1},
+            "tier": {"type": "enum", "values": ["free", "pro"]},
+        },
+        "rules": [
+            {"id": "R_YOUTH", "when": {"age": {"lt": 18}}, "then": {"plan": "youth"}},
+            {
+                "id": "R_ADULT_LOW",
+                "when": {"age": {"gte": 18}, "score": {"lt": 0.5}},
+                "then": {"plan": "standard"},
+            },
+            {
+                "id": "R_ADULT_HIGH_FREE",
+                "when": {"age": {"gte": 18}, "score": {"gte": 0.5}, "tier": {"eq": "free"}},
+                "then": {"plan": "plus"},
+            },
+            {
+                "id": "R_ADULT_HIGH_PRO",
+                "when": {"age": {"gte": 18}, "score": {"gte": 0.5}, "tier": {"eq": "pro"}},
+                "then": {"plan": "vip"},
+            },
+        ],
+    }
+    gap_table = {
+        "match_policy": "exclusive",
+        "variables": {"age": {"type": "int", "min": 0, "max": 120}},
+        "rules": [
+            {"id": "R1", "when": {"age": {"lt": 18}}, "then": "youth"},
+            {"id": "R2", "when": {"age": {"gt": 18}}, "then": "adult"},
+        ],
+    }
+    contradiction_table = {
+        "match_policy": "exclusive",
+        "variables": {"age": {"type": "int", "min": 0, "max": 120}},
+        "rules": [
+            {"id": "R1", "when": {"age": {"lte": 50}}, "then": "low"},
+            {"id": "R2", "when": {"age": {"gte": 50}}, "then": "high"},
+        ],
+    }
+    file_spec = workspace / "spec.json"
+    file_spec.write_text(json.dumps(pass_table), encoding="utf-8")
+
+    async def _run() -> tuple[int, list[str], str]:
+        proc = await asyncio.create_subprocess_exec(
+            _resolve_cli_command(),
+            cwd=tmp_path,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        raw_lines: list[str] = []
+
+        async def _send_and_read(payload: dict[str, object]) -> None:
+            assert proc.stdin is not None
+            assert proc.stdout is not None
+            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            raw_lines.append((await proc.stdout.readline()).decode("utf-8"))
+
+        try:
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "raw-z3-test", "version": "0.0.1"},
+                    },
+                }
+            )
+            proc.stdin.write(
+                (
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+                ).encode("utf-8")
+            )
+            await proc.stdin.drain()
+
+            await _send_and_read({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_decision_table",
+                        "arguments": {"table_json": json.dumps(pass_table)},
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_decision_table",
+                        "arguments": {"table_json": json.dumps(gap_table)},
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_decision_table",
+                        "arguments": {"table_json": json.dumps(contradiction_table)},
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_decision_table",
+                        "arguments": {
+                            "table_path": "../escape.json",
+                            "cwd": str(workspace),
+                        },
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_decision_table",
+                        "arguments": {
+                            "table_path": "spec.json",
+                            "cwd": str(workspace),
+                        },
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_decision_table",
+                        "arguments": {
+                            "table_json": (
+                                '{"variables":{"x":{"type":"bool"},"x":{"type":"bool"}},'
+                                '"rules":[{"id":"R1","when":{},"then":1}]}'
+                            ),
+                        },
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_decision_table",
+                        "arguments": {
+                            "table_json": (
+                                '{"variables":{"r":{"type":"real","min":0,"max":1}},'
+                                '"rules":[{"id":"R1","when":{},"then":0e1000000000}]}'
+                            ),
+                        },
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "ping", "arguments": {}},
+                }
+            )
+
+            proc.stdin.close()
+            await proc.stdin.wait_closed()
+            remaining_stdout = (await proc.stdout.read()).decode("utf-8")
+            stderr_text = (await proc.stderr.read()).decode("utf-8")
+            returncode = await proc.wait()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+        if remaining_stdout:
+            raw_lines.extend(remaining_stdout.splitlines(keepends=True))
+        return returncode, raw_lines, stderr_text
+
+    returncode, raw_lines, stderr_text = asyncio.run(asyncio.wait_for(_run(), timeout=20.0))
+
+    assert returncode == 0, f"CLI exited {returncode}:\n{stderr_text}"
+    assert len(raw_lines) >= 10
+
+    parsed_by_id: dict[object, dict[str, object]] = {}
+    for raw_line in raw_lines:
+        assert raw_line.strip(), f"Unexpected blank or non-JSON line on stdout: {raw_line!r}"
+        payload = json.loads(raw_line)
+        assert isinstance(payload, dict)
+        assert payload.get("jsonrpc") == "2.0"
+        if "id" in payload:
+            parsed_by_id[payload["id"]] = payload
+
+    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.issubset(parsed_by_id.keys())
+
+    def _extract_tool_text(resp_id: int) -> str:
+        result_obj = parsed_by_id[resp_id]["result"]
+        assert isinstance(result_obj, dict)
+        assert not result_obj.get("isError")
+        content = result_obj["content"]
+        assert isinstance(content, list)
+        texts: list[str] = []
+        for item in content:
+            assert isinstance(item, dict)
+            if item.get("type") == "text":
+                text = item.get("text")
+                assert isinstance(text, str)
+                texts.append(text)
+        return "\n".join(texts)
+
+    tools_result = parsed_by_id[2]["result"]
+    assert isinstance(tools_result, dict)
+    tools_list = tools_result["tools"]
+    assert isinstance(tools_list, list)
+    tool_names = {t["name"] for t in tools_list if isinstance(t, dict) and "name" in t}
+    assert "validate_decision_table" in tool_names
+
+    pass_text = _extract_tool_text(3)
+    assert pass_text.startswith("Status: PASS")
+    assert "Engine: z3" in pass_text
+
+    gap_text = _extract_tool_text(4)
+    assert gap_text.startswith("Status: FAIL")
+    assert "Gaps" in gap_text
+    assert "18" in gap_text
+    assert "Next step:" in gap_text
+
+    contradiction_text = _extract_tool_text(5)
+    assert contradiction_text.startswith("Status: FAIL")
+    assert "Contradictions" in contradiction_text
+    assert "R1 vs R2" in contradiction_text
+    assert "Next step:" in contradiction_text
+
+    err_text = _extract_tool_text(6)
+    assert err_text.startswith("ERROR:")
+    assert "Path traversal" in err_text
+    assert "Next step:" in err_text
+
+    file_pass_text = _extract_tool_text(7)
+    assert file_pass_text.startswith("Status: PASS")
+    assert "Engine: z3" in file_pass_text
+
+    # Confirm mcp v2 pre_parse_json was bypassed so strict JSON parser catches duplicate keys
+    # and extreme zero exponents over real MCP transport.
+    dup_key_text = _extract_tool_text(8)
+    assert dup_key_text.startswith("ERROR:")
+    assert "Duplicate JSON object key" in dup_key_text
+    assert "Next step:" in dup_key_text
+
+    zero_exp_text = _extract_tool_text(9)
+    assert zero_exp_text.startswith("ERROR:")
+    assert "exponent exceeds" in zero_exp_text
+    assert "Next step:" in zero_exp_text
+
+    ping_text = _extract_tool_text(10)
+    assert f"pong (lapis-mata {__version__})" in ping_text
