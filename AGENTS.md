@@ -1,9 +1,18 @@
 # LapisMata 開発規約
 
 ## 現在のフェーズとスコープ
-- 現在のフェーズ: **Phase 3（Citrinitas — 知性の覚醒 / 入口の機械化）**。
-- スコープ内: `validate_decision_table` MCP ツール（宣言的 JSON スキーマ、離散直積＋`z3-solver` SMT による空白・重複・矛盾・到達不能ルール検知、DoS・タイムアウト・パス安全性境界、`pytest.mark.parametrize` 連携用テストケース生成）、Non-Goals 入り GitHub Issue Forms（`.github/ISSUE_TEMPLATE/`）、およびメイン開発エージェント用ペルソナ／ワークフロー Skill（`.agents/skills/`）。
-- `.agents/docs/` は長期ロードマップ（Phase 1〜4）を記述している。明示的な指示がない限り、Phase 4 やスコープ外機能（GitHub Actions 上での AI PR 敵対的レビュー自動化、`on-loop-core` / `on-loop-template` 分離、Langfuse / メトリクス収集、汎用 GitHub API 読み書きラッパー、任意検証コマンド実行ランナー、force push、auto-merge）を先回り実装してはならない。
+- 現在のフェーズ: **Phase 4（Rubedo — 万能触媒の完成 / 監督の自動化・量産）**。
+- スコープ内:
+  - **Track A（PR 上の敵対的レビュー自動化）**: GitHub Actions から呼び出す軽量 Python スクリプトと薄い `ReviewProvider` 境界（第 1 号: `GeminiReviewProvider` / `GEMINI_API_KEY`）、インジェクション耐性プロンプト、PR 監査ログ用のラウンド別レビューコメント（履歴を上書き消去せず追記し、隠しマーカー `<!-- lapis-mata-review: sha=... -->` で同一コミット SHA への重複投稿のみ防止）、および `workflow_call` 対応の Reusable Workflow（`.github/workflows/reusable-adversarial-review.yml`、最小権限・フォーク PR へのシークレット非露出・差分上限）。
+  - **Track B（Core の Reusable Workflows 化＋薄い Template リポジトリ連携）**: 既存 CI・チート検知の Reusable Workflow 化と、別リポジトリの薄い Template からバージョン指定で外部参照できる配線。
+  - **Track C（メトリクス計測境界）**: CI 通過率・レビュー指摘件数・リトライ回数・トークン／費用の計測境界。
+  - **既存基盤の維持**: `inspect_workspace` / `submit_for_review` / `validate_decision_table` MCP ツール、Non-Goals 入り GitHub Issue Forms（`.github/ISSUE_TEMPLATE/`）、および `lapis-mata-dev` Skill（`.agents/skills/`）の不変条件を維持する。
+- Non-Goals（スコープ外・禁止事項）: 明示的な指示がない限り、以下の実装を禁止する:
+  - 自動マージ（auto-merge）および force-push（`--force` / `--force-with-lease`）
+  - `pull_request_target` の使用、およびフォーク PR への API シークレット露出
+  - PR 差分やコメント由来の任意シェルコマンド実行、任意検証コマンド実行ランナー、汎用 GitHub API 読み書きラッパー
+  - 既存 `lapis-mata` リポジトリ自体を Template リポジトリへ変換すること（Core として維持し、Template は薄い配線のみ別リポジトリ化する）
+- `.agents/docs/` は長期ロードマップ（Phase 1〜4）を記述している。Phase 4 の各 Track は小 PR 分割で段階的に実装し、現在の PR のスコープ外にある後続 Track や未着手機能を先回り実装してはならない。
 - フェーズ移行ルール: 新フェーズ用ブランチ（例: `phase/rubedo`）の最初のコミットで「現在のフェーズ」と本スコープ節を更新すること。
 
 ## 命名規則

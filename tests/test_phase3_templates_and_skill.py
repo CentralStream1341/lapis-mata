@@ -184,7 +184,7 @@ def test_agents_md_retains_core_invariants_in_japanese() -> None:
     assert AGENTS_MD.is_file()
     content = AGENTS_MD.read_text(encoding="utf-8")
     for token in (
-        "Phase 3",
+        "Phase 4",
         "validate_decision_table",
         "inspect_workspace",
         "submit_for_review",
