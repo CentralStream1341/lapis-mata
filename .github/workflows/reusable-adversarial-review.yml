@@ -1,0 +1,102 @@
+name: Reusable Adversarial PR Review
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: "Gemini model name used by GeminiReviewProvider"
+        required: false
+        type: string
+        default: "gemini-2.5-flash"
+      max_diff_chars:
+        description: "Maximum unified diff character count sent to the review provider"
+        required: false
+        type: number
+        default: 60000
+      max_output_tokens:
+        description: "Maximum output tokens requested from the review provider"
+        required: false
+        type: number
+        default: 8192
+      core_repository:
+        description: "LapisMata Core repository (`owner/repo`) hosting the review runner"
+        required: false
+        type: string
+        default: "CentralStream1341/lapis-mata"
+      core_ref:
+        description: "Pinned tag, branch, or commit SHA of LapisMata Core (blank for same-repo local run)"
+        required: false
+        type: string
+        default: ""
+      trusted_bot_authors:
+        description: "Comma-separated GitHub logins trusted for hidden SHA review markers"
+        required: false
+        type: string
+        default: "github-actions[bot]"
+      post_degraded_notice:
+        description: "Post a marker-free PR comment when review degrades on API errors"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      GEMINI_API_KEY:
+        description: "Gemini API key for adversarial review (optional; degrades safely when unset)"
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  adversarial-review:
+    name: adversarial-review
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout target PR repository (read-only data)
+        uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout LapisMata Core (external caller)
+        if: github.repository != inputs.core_repository || inputs.core_ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repository }}
+          ref: ${{ inputs.core_ref || 'main' }}
+          path: lapis-mata-core
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Set up Python 3.14
+        run: uv python install 3.14
+
+      - name: Sync LapisMata Core and run adversarial review
+        env:
+          USE_EXTERNAL_CORE: ${{ github.repository != inputs.core_repository || inputs.core_ref != '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REVIEW_TARGET_REPO_DIR: ${{ github.workspace }}/target-repo
+          REVIEW_MODEL: ${{ inputs.model }}
+          REVIEW_MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
+          REVIEW_MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
+          REVIEW_TRUSTED_AUTHORS: ${{ inputs.trusted_bot_authors }}
+          REVIEW_POST_DEGRADED_NOTICE: ${{ inputs.post_degraded_notice }}
+        run: |
+          if [ "$USE_EXTERNAL_CORE" = "true" ]; then
+            CORE_DIR="$GITHUB_WORKSPACE/lapis-mata-core"
+          else
+            CORE_DIR="$GITHUB_WORKSPACE/target-repo"
+          fi
+          uv --directory "$CORE_DIR" sync --locked --no-dev
+          uv --directory "$CORE_DIR" run --no-sync python .github/scripts/run_adversarial_review.py
