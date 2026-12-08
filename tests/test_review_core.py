@@ -558,7 +558,7 @@ def test_gemini_provider_refuses_redirects_and_redacts_http_errors() -> None:
     # 1. Redirect handler refuses all 3xx redirects unconditionally.
     redirect_handler = _RefuseAllRedirectsHandler()
     req = urllib.request.Request(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        f"https://generativelanguage.googleapis.com/v1beta/models/{DEFAULT_GEMINI_MODEL}:generateContent",
         method="POST",
     )
     with pytest.raises(ReviewProviderError, match="Refused HTTP 307 redirect") as redir_exc:
@@ -575,7 +575,7 @@ def test_gemini_provider_refuses_redirects_and_redacts_http_errors() -> None:
 
     # 2. HTTP 429 is retryable and redacts API key from error body.
     err_429 = urllib.error.HTTPError(
-        url="https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        url=f"https://generativelanguage.googleapis.com/v1beta/models/{DEFAULT_GEMINI_MODEL}:generateContent",
         code=429,
         msg="Too Many Requests",
         hdrs=http.client.HTTPMessage(),
@@ -591,7 +591,7 @@ def test_gemini_provider_refuses_redirects_and_redacts_http_errors() -> None:
 
     # 3. HTTP 403 is non-retryable and redacts API key.
     err_403 = urllib.error.HTTPError(
-        url="https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        url=f"https://generativelanguage.googleapis.com/v1beta/models/{DEFAULT_GEMINI_MODEL}:generateContent",
         code=403,
         msg="Forbidden",
         hdrs=http.client.HTTPMessage(),
@@ -844,3 +844,71 @@ def test_fallback_review_provider_falls_back_only_on_retryable_errors() -> None:
     assert exc_403.value.retryable is False
     assert len(fatal_primary_handler.requests) == 1
     assert len(untouched_fallback_handler.requests) == 0
+
+    # 3. HTTP 404 (deprecated/unavailable model) falls back to secondary model.
+    err_404 = urllib.error.HTTPError(
+        url=f"https://generativelanguage.googleapis.com/v1beta/models/{DEFAULT_GEMINI_MODEL}:generateContent",
+        code=404,
+        msg="Not Found",
+        hdrs=http.client.HTTPMessage(),
+        fp=io.BytesIO(b"model unavailable"),
+    )
+    not_found_composite = FallbackReviewProvider(
+        [
+            GeminiReviewProvider(
+                api_key=api_key,
+                model=DEFAULT_GEMINI_MODEL,
+                opener=_make_offline_opener(_RecordingHandler(error=err_404)),
+            ),
+            GeminiReviewProvider(
+                api_key=api_key,
+                model=DEFAULT_GEMINI_FALLBACK_MODEL,
+                opener=_make_offline_opener(
+                    _RecordingHandler(response_bytes=_make_gemini_envelope(ok_json))
+                ),
+            ),
+        ]
+    )
+    res_404 = not_found_composite.review(_sample_request())
+    assert res_404.model == DEFAULT_GEMINI_FALLBACK_MODEL
+
+    # 4. When all candidates fail, error summary preserves BOTH primary and fallback causes.
+    err_503_primary = urllib.error.HTTPError(
+        url=f"https://generativelanguage.googleapis.com/v1beta/models/{DEFAULT_GEMINI_MODEL}:generateContent",
+        code=503,
+        msg="Service Unavailable",
+        hdrs=http.client.HTTPMessage(),
+        fp=io.BytesIO(b"primary high demand"),
+    )
+    err_503_secondary = urllib.error.HTTPError(
+        url=(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{DEFAULT_GEMINI_FALLBACK_MODEL}:generateContent"
+        ),
+        code=503,
+        msg="Service Unavailable",
+        hdrs=http.client.HTTPMessage(),
+        fp=io.BytesIO(b"secondary high demand"),
+    )
+    both_fail = FallbackReviewProvider(
+        [
+            GeminiReviewProvider(
+                api_key=api_key,
+                model=DEFAULT_GEMINI_MODEL,
+                opener=_make_offline_opener(_RecordingHandler(error=err_503_primary)),
+            ),
+            GeminiReviewProvider(
+                api_key=api_key,
+                model=DEFAULT_GEMINI_FALLBACK_MODEL,
+                opener=_make_offline_opener(_RecordingHandler(error=err_503_secondary)),
+            ),
+        ]
+    )
+    with pytest.raises(ReviewProviderError) as both_exc:
+        both_fail.review(_sample_request())
+    combined_msg = str(both_exc.value)
+    assert DEFAULT_GEMINI_MODEL in combined_msg
+    assert DEFAULT_GEMINI_FALLBACK_MODEL in combined_msg
+    assert "primary high demand" in combined_msg
+    assert "secondary high demand" in combined_msg
+    assert api_key not in combined_msg

@@ -600,7 +600,7 @@ class GeminiReviewProvider:
 
 
 class FallbackReviewProvider:
-    """Composite ReviewProvider that falls back to subsequent providers on retryable errors."""
+    """Composite ReviewProvider that falls back on retryable or model-not-found (404) errors."""
 
     def __init__(self, providers: Sequence[ReviewProvider]) -> None:
         if not providers:
@@ -620,13 +620,26 @@ class FallbackReviewProvider:
         return self._providers[0].model_name
 
     def review(self, request: ReviewRequest) -> ReviewResult:
+        failures: list[str] = []
         last_error: ReviewProviderError | None = None
         for idx, candidate in enumerate(self._providers):
             try:
                 return candidate.review(request)
             except ReviewProviderError as exc:
                 last_error = exc
-                if not exc.retryable or idx == len(self._providers) - 1:
+                should_fallback = exc.retryable or exc.status_code == 404
+                if not should_fallback and idx == 0:
                     raise
+                detail = truncate_output(str(exc), max_chars=400)
+                failures.append(f"{candidate.model_name}: {detail}")
+                if not should_fallback or idx == len(self._providers) - 1:
+                    break
         assert last_error is not None
-        raise last_error
+        if len(failures) == 1:
+            raise last_error
+        combined = truncate_output(" | ".join(failures), max_chars=1_500)
+        raise ReviewProviderError(
+            f"All review providers failed ({combined})",
+            status_code=last_error.status_code,
+            retryable=last_error.retryable,
+        ) from None

@@ -547,6 +547,13 @@ def _try_post_degraded_notice(
         return
 
 
+def _resolve_fallback_model(env: Mapping[str, str]) -> str:
+    """Return fallback model from env; explicit empty string disables fallback."""
+    if "REVIEW_FALLBACK_MODEL" not in env:
+        return DEFAULT_GEMINI_FALLBACK_MODEL
+    return env["REVIEW_FALLBACK_MODEL"].strip()
+
+
 def _build_default_provider(
     *,
     api_key: str,
@@ -772,7 +779,12 @@ def run_adversarial_review(
             exit_code=0,
         )
 
-    attempts = max(1, max_provider_attempts)
+    # Avoid multiplying retries across multi-model FallbackReviewProvider chains:
+    # single-provider runs retry up to max_provider_attempts, whereas composite fallback
+    # chains already attempt primary -> fallback in a single bounded pass.
+    attempts = (
+        1 if isinstance(active_provider, FallbackReviewProvider) else max(1, max_provider_attempts)
+    )
     last_provider_error: ReviewProviderError | None = None
     result = None
     for attempt in range(1, attempts + 1):
@@ -908,10 +920,7 @@ def main(
     try:
         ctx = load_pull_request_event_file(Path(raw_event_path))
         model = effective_env.get("REVIEW_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
-        raw_fallback_env = effective_env.get("REVIEW_FALLBACK_MODEL")
-        fallback_model = (
-            DEFAULT_GEMINI_FALLBACK_MODEL if raw_fallback_env is None else raw_fallback_env.strip()
-        )
+        fallback_model = _resolve_fallback_model(effective_env)
         max_diff_chars = _parse_int_env(
             effective_env.get("REVIEW_MAX_DIFF_CHARS"),
             name="REVIEW_MAX_DIFF_CHARS",
