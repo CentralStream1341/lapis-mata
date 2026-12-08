@@ -1,0 +1,108 @@
+name: Reusable Adversarial PR Review
+
+on:
+  workflow_call:
+    inputs:
+      core_ref:
+        description: >-
+          Pinned tag or commit SHA of LapisMata Core to execute (required; never falls back to a
+          floating branch, and target PR repository code is never executed).
+        required: true
+        type: string
+      core_repository:
+        description: "LapisMata Core repository (`owner/repo`) hosting the review runner"
+        required: false
+        type: string
+        default: "CentralStream1341/lapis-mata"
+      model:
+        description: "Gemini model name used by GeminiReviewProvider"
+        required: false
+        type: string
+        default: "gemini-2.5-flash"
+      max_diff_chars:
+        description: "Maximum unified diff character count sent to the review provider"
+        required: false
+        type: number
+        default: 60000
+      max_output_tokens:
+        description: "Maximum output tokens requested from the review provider"
+        required: false
+        type: number
+        default: 8192
+      trusted_bot_authors:
+        description: "Comma-separated GitHub logins trusted for hidden SHA review markers"
+        required: false
+        type: string
+        default: "github-actions[bot]"
+      post_degraded_notice:
+        description: "Post a marker-free PR comment when review degrades on API errors"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      GEMINI_API_KEY:
+        description: "Gemini API key for adversarial review (optional; degrades safely when unset)"
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  adversarial-review:
+    name: adversarial-review
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    concurrency:
+      group: >-
+        lapis-mata-adversarial-review-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout target PR repository (read-only data)
+        uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout trusted LapisMata Core at pinned core_ref
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repository }}
+          ref: ${{ inputs.core_ref }}
+          path: lapis-mata-core
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Set up Python 3.14
+        run: uv python install 3.14
+
+      - name: Sync trusted LapisMata Core and run adversarial review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REVIEW_TARGET_REPO_DIR: ${{ github.workspace }}/target-repo
+          REVIEW_MODEL: ${{ inputs.model }}
+          REVIEW_MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
+          REVIEW_MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
+          REVIEW_TRUSTED_AUTHORS: ${{ inputs.trusted_bot_authors }}
+          REVIEW_POST_DEGRADED_NOTICE: ${{ inputs.post_degraded_notice }}
+        run: |
+          CORE_DIR="$GITHUB_WORKSPACE/lapis-mata-core"
+          if [ ! -f "$CORE_DIR/.github/scripts/run_adversarial_review.py" ]; then
+            echo "LapisMata adversarial review runner not yet present at pinned core_ref; skipping safely." >&2
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf "### LapisMata Adversarial Review: Skipped (Bootstrap)\n- Runner script not yet present at pinned \`core_ref\`.\n" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          uv --directory "$CORE_DIR" sync --locked --no-dev
+          uv --directory "$CORE_DIR" run --no-sync python .github/scripts/run_adversarial_review.py
