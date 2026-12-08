@@ -1,0 +1,7 @@
+# Governance, rules, dependencies, and CI wiring
+/AGENTS.md                      @YOUR_GITHUB_OWNER
+/pyproject.toml                 @YOUR_GITHUB_OWNER
+/uv.lock                        @YOUR_GITHUB_OWNER
+/.github/                       @YOUR_GITHUB_OWNER
+/.agents/                       @YOUR_GITHUB_OWNER
+/specs/                         @YOUR_GITHUB_OWNER

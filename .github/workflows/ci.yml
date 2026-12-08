@@ -18,33 +18,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  quality-gate:
+    uses: ./.github/workflows/reusable-python-ci.yml
+    with:
+      python_version: "3.14"
+      check_interface: "poe"
+      enable_cache: true
+
+  cheat-guard:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/reusable-cheat-guard.yml
+    with:
+      core_ref: ${{ github.event.pull_request.base.sha || github.sha }}
+
   ci:
     name: ci
+    if: always()
+    needs:
+      - quality-gate
+      - cheat-guard
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-
-      - name: Set up Python 3.14
-        run: uv python install 3.14
-
-      - name: Sync dependencies
-        run: uv sync --locked
-
-      - name: Run quality gate
-        run: uv run poe check
-
-      - name: Run PR cheat-diff guard
-        if: github.event_name == 'pull_request'
+      - name: Evaluate required CI gate
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: uv run python .github/scripts/check_pr_diff.py
+          EVENT_NAME: ${{ github.event_name }}
+          QUALITY_GATE_RESULT: ${{ needs.quality-gate.result }}
+          CHEAT_GUARD_RESULT: ${{ needs.cheat-guard.result }}
+        run: |
+          set -euo pipefail
+          if [ "$QUALITY_GATE_RESULT" != "success" ]; then
+            echo "ERROR: quality-gate did not succeed (result=$QUALITY_GATE_RESULT)." >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$CHEAT_GUARD_RESULT" != "success" ]; then
+              echo "ERROR: cheat-guard must succeed on pull_request (result=$CHEAT_GUARD_RESULT)." >&2
+              exit 1
+            fi
+          else
+            if [ "$CHEAT_GUARD_RESULT" != "success" ] && [ "$CHEAT_GUARD_RESULT" != "skipped" ]; then
+              echo "ERROR: cheat-guard failed on $EVENT_NAME (result=$CHEAT_GUARD_RESULT)." >&2
+              exit 1
+            fi
+          fi
+          echo "CI gate PASSED (event=$EVENT_NAME, quality-gate=$QUALITY_GATE_RESULT, cheat-guard=$CHEAT_GUARD_RESULT)."

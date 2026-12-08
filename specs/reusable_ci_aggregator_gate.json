@@ -1,0 +1,53 @@
+{
+  "name": "reusable_ci_aggregator_gate",
+  "description": "CI 集約ジョブ（ci）の合否判定仕様（pull_request 時は cheat-guard の success を必須化）",
+  "match_policy": "exclusive",
+  "variables": {
+    "event_type": { "type": "enum", "values": ["pull_request", "push"] },
+    "quality_gate": { "type": "enum", "values": ["success", "not_success"] },
+    "cheat_guard": { "type": "enum", "values": ["success", "skipped", "failed"] }
+  },
+  "rules": [
+    {
+      "id": "R1_quality_not_success",
+      "when": { "quality_gate": { "eq": "not_success" } },
+      "then": { "ci_pass": false }
+    },
+    {
+      "id": "R2_pr_both_success",
+      "when": {
+        "event_type": { "eq": "pull_request" },
+        "quality_gate": { "eq": "success" },
+        "cheat_guard": { "eq": "success" }
+      },
+      "then": { "ci_pass": true }
+    },
+    {
+      "id": "R3_pr_cheat_not_success",
+      "when": {
+        "event_type": { "eq": "pull_request" },
+        "quality_gate": { "eq": "success" },
+        "cheat_guard": { "in": ["skipped", "failed"] }
+      },
+      "then": { "ci_pass": false }
+    },
+    {
+      "id": "R4_push_ok",
+      "when": {
+        "event_type": { "eq": "push" },
+        "quality_gate": { "eq": "success" },
+        "cheat_guard": { "in": ["success", "skipped"] }
+      },
+      "then": { "ci_pass": true }
+    },
+    {
+      "id": "R5_push_cheat_failed",
+      "when": {
+        "event_type": { "eq": "push" },
+        "quality_gate": { "eq": "success" },
+        "cheat_guard": { "eq": "failed" }
+      },
+      "then": { "ci_pass": false }
+    }
+  ]
+}
