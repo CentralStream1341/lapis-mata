@@ -1,0 +1,50 @@
+{
+  "name": "adversarial_review_trigger_policy",
+  "description": "PR 敵対的レビューの発火・安全スキップ判定仕様（Phase 4 Track A / Q1）",
+  "match_policy": "first_match",
+  "variables": {
+    "is_fork": { "type": "bool" },
+    "is_draft": { "type": "bool" },
+    "already_reviewed_sha": { "type": "bool" },
+    "has_api_key": { "type": "bool" },
+    "has_diff": { "type": "bool" }
+  },
+  "rules": [
+    {
+      "id": "R1_skip_fork",
+      "when": { "is_fork": { "eq": true } },
+      "then": { "action": "skip", "reason": "fork_pr" }
+    },
+    {
+      "id": "R2_skip_draft",
+      "when": { "is_draft": { "eq": true } },
+      "then": { "action": "skip", "reason": "draft_pr" }
+    },
+    {
+      "id": "R3_skip_duplicate_sha",
+      "when": { "already_reviewed_sha": { "eq": true } },
+      "then": { "action": "skip", "reason": "already_reviewed_sha" }
+    },
+    {
+      "id": "R4_skip_missing_api_key",
+      "when": { "has_api_key": { "eq": false } },
+      "then": { "action": "skip", "reason": "missing_api_key" }
+    },
+    {
+      "id": "R5_skip_empty_diff",
+      "when": { "has_diff": { "eq": false } },
+      "then": { "action": "skip", "reason": "empty_diff" }
+    },
+    {
+      "id": "R6_run_review",
+      "when": {
+        "is_fork": { "eq": false },
+        "is_draft": { "eq": false },
+        "already_reviewed_sha": { "eq": false },
+        "has_api_key": { "eq": true },
+        "has_diff": { "eq": true }
+      },
+      "then": { "action": "run", "reason": "eligible" }
+    }
+  ]
+}
