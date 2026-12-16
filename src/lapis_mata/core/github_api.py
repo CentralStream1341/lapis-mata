@@ -58,6 +58,8 @@ class PullRequestDetail:
     base_ref: str
     is_fork: bool
     changed_files_count: int | None = None
+    author_login: str = ""
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -207,6 +209,9 @@ def _parse_pr_detail(payload: object) -> PullRequestDetail:
         if isinstance(raw_changed_files, int) and not isinstance(raw_changed_files, bool)
         else None
     )
+    user = payload.get("user")
+    author_login = user.get("login", "") if isinstance(user, dict) else ""
+    raw_created_at = payload.get("created_at")
 
     return PullRequestDetail(
         number=number,
@@ -221,6 +226,8 @@ def _parse_pr_detail(payload: object) -> PullRequestDetail:
         base_ref=raw_base_ref if isinstance(raw_base_ref, str) else "",
         is_fork=_is_fork_pr_payload(head, base),
         changed_files_count=changed_files_count,
+        author_login=author_login if isinstance(author_login, str) else "",
+        created_at=raw_created_at if isinstance(raw_created_at, str) else "",
     )
 
 

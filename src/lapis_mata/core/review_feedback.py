@@ -15,6 +15,9 @@ from lapis_mata.core.github_auth import (
 )
 from lapis_mata.core.redaction import format_error, redact_secrets
 from lapis_mata.core.review_policy import (
+    TRUSTED_HUMAN_ASSOCIATIONS as TRUSTED_HUMAN_ASSOCIATIONS,
+)
+from lapis_mata.core.review_policy import (
     ReviewCommentRecord,
     extract_reviewed_sha,
     sanitize_untrusted_text,
@@ -34,7 +37,6 @@ from lapis_mata.core.submit import (
 )
 
 REVIEW_FEEDBACK_PERMISSIONS: dict[str, str] = {"pull_requests": "read"}
-TRUSTED_HUMAN_ASSOCIATIONS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 MAX_REVIEW_FEEDBACK_CHARS: int = 12_000
 MAX_REVIEW_FEEDBACK_BYTES: int = 24_000
 MAX_REVIEW_ROUNDS_SHOWN: int = 10

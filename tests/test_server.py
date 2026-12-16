@@ -24,7 +24,11 @@ from lapis_mata.server import (
     ensure_stderr_logging,
     fetch_pending_review,
     fetch_pr_review_feedback,
+    fetch_pr_timeline_entry,
+    fetch_pr_timeline_entry_reviewer,
     inspect_workspace,
+    list_pr_timeline,
+    list_pr_timeline_reviewer,
     ping,
     post_dev_response,
     post_review_result,
@@ -708,6 +712,8 @@ def test_resolve_server_role_and_create_server_tool_isolation(
         "validate_decision_table",
         "fetch_pr_review_feedback",
         "post_dev_response",
+        "list_pr_timeline",
+        "fetch_pr_timeline_entry",
         "fetch_pending_review",
         "post_review_result",
     }
@@ -718,11 +724,15 @@ def test_resolve_server_role_and_create_server_tool_isolation(
         "validate_decision_table",
         "fetch_pr_review_feedback",
         "post_dev_response",
+        "list_pr_timeline",
+        "fetch_pr_timeline_entry",
     }
     assert reviewer_tools == {
         "ping",
         "fetch_pending_review",
         "post_review_result",
+        "list_pr_timeline",
+        "fetch_pr_timeline_entry",
     }
 
 
@@ -738,12 +748,20 @@ def test_resolve_server_role_and_create_server_tool_isolation(
                 "validate_decision_table",
                 "fetch_pr_review_feedback",
                 "post_dev_response",
+                "list_pr_timeline",
+                "fetch_pr_timeline_entry",
             },
             {"fetch_pending_review", "post_review_result"},
         ),
         (
             "reviewer",
-            {"ping", "fetch_pending_review", "post_review_result"},
+            {
+                "ping",
+                "fetch_pending_review",
+                "post_review_result",
+                "list_pr_timeline",
+                "fetch_pr_timeline_entry",
+            },
             {
                 "inspect_workspace",
                 "submit_for_review",
@@ -1251,3 +1269,105 @@ def test_mcp_cli_stdio_post_dev_response_role_enforcement(tmp_path: Path) -> Non
         if isinstance(item, dict) and item.get("type") == "text"
     )
     assert "Unknown tool: post_dev_response" in reviewer_text
+
+
+def test_pr_timeline_server_wrappers_redact_unexpected_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "ghs_unexpected_timeline_wrapper_secret_98765"
+
+    def _boom(**_kwargs: object) -> str:
+        raise RuntimeError(f"boom with token={secret}")
+
+    monkeypatch.setattr(server_module, "list_pr_timeline_core", _boom)
+    monkeypatch.setattr(server_module, "fetch_pr_timeline_entry_core", _boom)
+
+    with caplog.at_level(logging.ERROR, logger="lapis_mata.server"):
+        results = [
+            list_pr_timeline(repo="o/r", pr_number=1),
+            fetch_pr_timeline_entry(repo="o/r", pr_number=1, index=-1),
+            list_pr_timeline_reviewer(repo="o/r", pr_number=1),
+            fetch_pr_timeline_entry_reviewer(repo="o/r", pr_number=1, index=-1),
+        ]
+
+    for res in results:
+        assert len(res) <= MAX_OUTPUT_CHARS
+        assert res.startswith("ERROR:")
+        assert secret not in res
+        assert "[REDACTED]" in res
+        assert "Next step:" in res
+    assert secret not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+
+def test_mcp_cli_stdio_pr_timeline_tools_schema_and_role_isolation(tmp_path: Path) -> None:
+    missing_creds = tmp_path / "missing-creds"
+
+    async def _inspect_and_call(
+        role_env: str,
+    ) -> tuple[dict[str, set[str]], list[dict[str, object]]]:
+        child_env = os.environ.copy()
+        child_env[ROLE_ENV_VAR] = role_env
+        child_env["HOME"] = str(tmp_path)
+        child_env["LAPIS_MATA_CREDENTIALS_DIR"] = str(missing_creds)
+        server_params = StdioServerParameters(
+            command=_resolve_cli_command(),
+            args=[],
+            env=child_env,
+        )
+        async with (
+            stdio_client(server_params) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+        ):
+            await session.initialize()
+            tools_result = await session.list_tools()
+            schemas: dict[str, set[str]] = {}
+            for tool in tools_result.tools:
+                if tool.name in {"list_pr_timeline", "fetch_pr_timeline_entry"}:
+                    props = tool.input_schema.get("properties", {})
+                    assert isinstance(props, dict)
+                    schemas[tool.name] = set(props.keys())
+
+            call_results: list[dict[str, object]] = []
+            if role_env == "reviewer":
+                res_list = await session.call_tool(
+                    "list_pr_timeline",
+                    {"repo": "owner/repo", "pr_number": 1},
+                )
+                res_entry = await session.call_tool(
+                    "fetch_pr_timeline_entry",
+                    {"repo": "owner/repo", "pr_number": 1, "index": -1},
+                )
+                call_results = [
+                    res_list.model_dump(by_alias=True),
+                    res_entry.model_dump(by_alias=True),
+                ]
+            return schemas, call_results
+
+    rev_schemas, rev_calls = asyncio.run(
+        asyncio.wait_for(_inspect_and_call("reviewer"), timeout=15.0)
+    )
+    assert set(rev_schemas) == {"list_pr_timeline", "fetch_pr_timeline_entry"}
+    for tool_name, prop_names in rev_schemas.items():
+        assert "cwd" not in prop_names, f"{tool_name} must NOT expose cwd on reviewer role"
+        assert {"repo", "pr_number"}.issubset(prop_names)
+
+    assert len(rev_calls) == 2
+    for resp in rev_calls:
+        assert not resp.get("isError")
+        content = resp["content"]
+        assert isinstance(content, list)
+        text = "\n".join(
+            str(item["text"])
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        assert text.startswith("ERROR:")
+        assert "github-app.json" in text
+        assert "Next step:" in text
+
+    dev_schemas, _ = asyncio.run(asyncio.wait_for(_inspect_and_call("dev"), timeout=15.0))
+    assert set(dev_schemas) == {"list_pr_timeline", "fetch_pr_timeline_entry"}
+    for tool_name, prop_names in dev_schemas.items():
+        assert "cwd" in prop_names, f"{tool_name} should expose cwd on dev role"

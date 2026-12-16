@@ -20,6 +20,9 @@ from lapis_mata.core.review_policy import (
     normalize_commit_sha,
     sanitize_untrusted_text,
 )
+from lapis_mata.core.review_policy import (
+    extract_dev_response_sha as extract_dev_response_sha,
+)
 from lapis_mata.core.review_queue import _validate_pr_number, _validate_repo_slug
 from lapis_mata.core.submit import CHECK_ACTIVE_ENV_VAR
 
