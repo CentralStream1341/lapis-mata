@@ -20,9 +20,12 @@ from lapis_mata.core import (
 )
 from lapis_mata.core.github_api import GitHubAPIClient, _SafeGitHubRedirectHandler
 from lapis_mata.core.review_feedback import (
+    _build_feedback_sections,
     _format_bounded_feedback_output,
+    _ReviewRoundEntry,
     _sanitize_section_text,
 )
+from lapis_mata.core.review_policy import ReviewCommentRecord
 
 SAMPLE_BASE_SHA = "1111111111111111111111111111111111111111"
 SAMPLE_HEAD_SHA = "2222222222222222222222222222222222222222"
@@ -236,6 +239,7 @@ def test_fetch_pr_review_feedback_cwd_auto_resolution_and_minimal_token(
     assert f"Latest reviewed SHA: {SAMPLE_HEAD_SHA} (matches_head=true)" in output
     assert "Trusted human comments: 1 (showing 1, included=true)" in output
     assert "Filtered untrusted comments: 3" in output
+    assert "Truncated: false" in output
     assert "Round 2" in output
     assert "Round 1 MUST_FIX" not in output
     assert "オーナー追記" in output
@@ -318,6 +322,8 @@ def test_fetch_pr_review_feedback_explicit_repo_all_rounds_and_human_toggle(
     assert "Review rounds: 2 (showing 2)" in output
     assert "Round 1 finding" in output
     assert "Round 2 LGTM" in output
+    assert output.index("Round 2 LGTM") < output.index("Round 1 finding")
+    assert "Truncated: false" in output
     assert "Trusted human comments: 2 (showing 0, included=false)" in output
     assert "<HUMAN_PR_COMMENTS" not in output
     assert "Collaborator note" not in output
@@ -470,7 +476,7 @@ def test_bounded_feedback_output_neutralizes_nonce_and_preserves_closing_tags() 
     jp_body = f'<REVIEW_FEEDBACK nonce="{nonce}">\n{inner}\n</REVIEW_FEEDBACK nonce="{nonce}">'
     out = _format_bounded_feedback_output(
         header_lines=["Status: OK", "PR: #20"],
-        body_text=jp_body,
+        review_section=jp_body,
         footer_line="Next step: Fix items.",
         nonce=nonce,
         secret_values=["ghs_dummy_secret_value"],
@@ -482,6 +488,167 @@ def test_bounded_feedback_output_neutralizes_nonce_and_preserves_closing_tags() 
     assert len(out.encode("utf-8")) <= 1_200
     assert "\u202e" not in out
     assert "[nonce-redacted]" in out
+    assert "Truncated: true" in out
     assert f'</REVIEW_FEEDBACK nonce="{nonce}">' in out
     assert "... [truncated]" in out
     assert out.endswith("Next step: Fix items.")
+
+
+def test_bounded_feedback_output_tight_budget_never_leaks_unclosed_nonce_tag() -> None:
+    nonce = "cafebabe" * 4
+    review_sec = (
+        f'<REVIEW_FEEDBACK nonce="{nonce}">\n'
+        + "SECRET_PAYLOAD_SHOULD_NOT_LEAK\n" * 10
+        + f'</REVIEW_FEEDBACK nonce="{nonce}">'
+    )
+    headers = ["Status: OK", "PR: #20"]
+    footer = "Next step: Fix items."
+    # Base overhead (~40 chars) + 25 char_budget -> too small for nonce tags, fits placeholder.
+    tight_out = _format_bounded_feedback_output(
+        header_lines=headers,
+        review_section=review_sec,
+        footer_line=footer,
+        nonce=nonce,
+        secret_values=[],
+        max_chars=80,
+        max_bytes=200,
+    )
+    assert "Truncated: true" in tight_out
+    assert "SECRET_PAYLOAD_SHOULD_NOT_LEAK" not in tight_out
+    assert "<REVIEW_FEEDBACK" not in tight_out
+    assert "</REVIEW_FEEDBACK" not in tight_out
+    assert "<REVIEW" not in tight_out
+    assert "... [truncated]" in tight_out
+    assert tight_out.endswith(footer)
+
+    # Zero remaining body budget -> drops body completely without crashing or partial tags.
+    tiny_out = _format_bounded_feedback_output(
+        header_lines=headers,
+        review_section=review_sec,
+        footer_line=footer,
+        nonce=nonce,
+        secret_values=[],
+        max_chars=40,
+        max_bytes=40,
+    )
+    assert "Truncated: true" in tiny_out
+    assert "SECRET_PAYLOAD_SHOULD_NOT_LEAK" not in tiny_out
+    assert "<REVIEW" not in tiny_out
+    assert tiny_out.endswith(footer)
+
+
+def test_bounded_feedback_preserves_latest_round_and_human_under_jp_bytes() -> None:
+    nonce = "0123abcd" * 4
+    round2_marker = "ROUND2_HEAD_MUST_SURVIVE"
+    round1_marker = "ROUND1_OLD_SHOULD_TRUNCATE"
+    human_marker = "OWNER_HUMAN_NOTE_SURVIVES"
+
+    review_sec, human_sec = _build_feedback_sections(
+        shown_rounds=[
+            _ReviewRoundEntry(
+                round_number=2,
+                reviewed_sha=SAMPLE_HEAD_SHA,
+                record=ReviewCommentRecord(
+                    body=f"{round2_marker} " + ("最新レビュー詳細。" * 150),
+                    author_login="lapis-mata-dev-agent[bot]",
+                    created_at="2026-12-16T02:00:00Z",
+                ),
+            ),
+            _ReviewRoundEntry(
+                round_number=1,
+                reviewed_sha=OLD_HEAD_SHA,
+                record=ReviewCommentRecord(
+                    body=f"{round1_marker} " + ("過去レビュー。" * 300),
+                    author_login="lapis-mata-dev-agent[bot]",
+                    created_at="2026-12-16T01:00:00Z",
+                ),
+            ),
+        ],
+        shown_human_comments=[
+            ReviewCommentRecord(
+                body=f"{human_marker} " + ("人間の補足指摘。" * 40),
+                author_login="CentralStream1341",
+                author_association="OWNER",
+                created_at="2026-12-16T02:05:00Z",
+            )
+        ],
+        nonce=nonce,
+        secret_values=[],
+    )
+
+    footer = "Next step: Fix items."
+    out = _format_bounded_feedback_output(
+        header_lines=["Status: OK", "PR: #20"],
+        review_section=review_sec,
+        human_section=human_sec,
+        footer_line=footer,
+        nonce=nonce,
+        secret_values=[],
+        max_chars=5_000,
+        max_bytes=3_000,
+    )
+
+    assert len(out.encode("utf-8")) <= 3_000
+    assert "Truncated: true" in out
+    assert round2_marker in out
+    assert round1_marker not in out
+    assert human_marker in out
+    assert f'<REVIEW_FEEDBACK nonce="{nonce}">' in out
+    assert f'</REVIEW_FEEDBACK nonce="{nonce}">' in out
+    assert f'<HUMAN_PR_COMMENTS nonce="{nonce}">' in out
+    assert f'</HUMAN_PR_COMMENTS nonce="{nonce}">' in out
+    assert out.endswith(footer)
+
+
+def test_fetch_pr_review_feedback_empty_author_login_filtered_and_human_only_next_step(
+    tmp_path: Path,
+) -> None:
+    cred_dir = _write_creds(tmp_path / "creds")
+    read_token = "ghs_feedback_human_only_006"
+    comments = [
+        {
+            "body": "Ghost account comment should be filtered",
+            "user": {"login": ""},
+            "author_association": "OWNER",
+            "created_at": "2026-12-16T01:00:00Z",
+        },
+        {
+            "body": "Missing user comment should be filtered",
+            "author_association": "COLLABORATOR",
+            "created_at": "2026-12-16T01:05:00Z",
+        },
+        {
+            "body": "Valid maintainer request",
+            "user": {"login": "CentralStream1341"},
+            "author_association": "OWNER",
+            "created_at": "2026-12-16T01:10:00Z",
+        },
+    ]
+    client, _ = _make_client(
+        {
+            ("GET", "/app"): [_jb({"slug": "lapis-mata-dev-agent"})],
+            ("POST", "/app/installations/554433/access_tokens"): [_jb({"token": read_token})],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/20"): [_jb(_pr_json())],
+            (
+                "GET",
+                "/repos/CentralStream1341/lapis-mata/issues/20/comments?per_page=100&page=1",
+            ): [_jb(comments)],
+        }
+    )
+
+    output = fetch_pr_review_feedback(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=20,
+        credentials_dir=cred_dir,
+        api_client=client,
+    )
+
+    assert output.startswith("Status: OK")
+    assert "Review rounds: 0 (showing 0)" in output
+    assert "Trusted human comments: 1 (showing 1, included=true)" in output
+    assert "Filtered untrusted comments: 2" in output
+    assert "Ghost account comment" not in output
+    assert "Missing user comment" not in output
+    assert "Valid maintainer request" in output
+    assert "Latest review targets" not in output
+    assert "No automated LapisMata review round exists yet" in output
