@@ -15,6 +15,7 @@ from lapis_mata.core import (
 from lapis_mata.core import fetch_pending_review as fetch_pending_review_core
 from lapis_mata.core import fetch_pr_review_feedback as fetch_pr_review_feedback_core
 from lapis_mata.core import inspect_workspace as inspect_workspace_core
+from lapis_mata.core import post_dev_response as post_dev_response_core
 from lapis_mata.core import post_review_result as post_review_result_core
 from lapis_mata.core import submit_for_review as submit_for_review_core
 from lapis_mata.core import validate_decision_table as validate_decision_table_core
@@ -183,6 +184,40 @@ def fetch_pr_review_feedback(
         )
 
 
+def post_dev_response(
+    summary: str,
+    cwd: str = "",
+    repo: str = "",
+    pr_number: int = 0,
+    head_sha: str = "",
+    in_reply_to_round: int = 0,
+    addressed_items: tuple[str, ...] = (),
+    notes: str = "",
+) -> str:
+    """Append a structured Japanese dev-response audit comment to an open non-fork PR."""
+    try:
+        return post_dev_response_core(
+            summary=summary,
+            cwd=cwd,
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            in_reply_to_round=in_reply_to_round,
+            addressed_items=addressed_items,
+            notes=notes,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in post_dev_response: %s",
+            redact_secrets(str(exc)),
+        )
+        return format_error(
+            "Unexpected failure while posting dev response comment.",
+            "Inspect server stderr logs and GitHub App permissions, then retry.",
+            detail=str(exc),
+        )
+
+
 def fetch_pending_review(
     repo: str = "",
     pr_number: int = 0,
@@ -248,6 +283,7 @@ def create_server(role: ServerRole | None = None) -> MCPServer:
         server.add_tool(submit_for_review)
         server.add_tool(validate_decision_table)
         server.add_tool(fetch_pr_review_feedback)
+        server.add_tool(post_dev_response)
     if effective_role in {"all", "reviewer"}:
         server.add_tool(fetch_pending_review)
         server.add_tool(post_review_result)
