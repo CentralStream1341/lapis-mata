@@ -24,6 +24,7 @@ from lapis_mata.core.github_auth import (
 )
 from lapis_mata.core.redaction import format_error, redact_secrets, truncate_output
 from lapis_mata.core.review_policy import (
+    ReviewCommentRecord,
     ReviewRequest,
     ReviewResult,
     format_review_comment,
@@ -31,6 +32,7 @@ from lapis_mata.core.review_policy import (
     next_review_round,
     normalize_commit_sha,
     sanitize_untrusted_text,
+    summarize_discussion_since_last_review,
 )
 from lapis_mata.core.review_prompt import (
     BuiltReviewPrompt,
@@ -86,6 +88,7 @@ class _PendingReviewItem:
     pr: PullRequestDetail
     round_number: int
     read_token: str
+    comments: tuple[ReviewCommentRecord, ...] = ()
 
 
 def evaluate_queue_eligibility(
@@ -757,6 +760,7 @@ def fetch_pending_review(
                         pr=pr,
                         round_number=round_number,
                         read_token=read_token,
+                        comments=tuple(comments),
                     )
                 )
                 break
@@ -805,6 +809,7 @@ def fetch_pending_review(
                         pr=pr,
                         round_number=round_number,
                         read_token=read_token,
+                        comments=tuple(comments),
                     )
                 )
 
@@ -922,6 +927,7 @@ def fetch_pending_review(
                 f"Base SHA: {selected.pr.base_sha}",
                 f"Round: {selected.round_number}",
                 f"Bot login: {bot_login}",
+                f"Discussion since last review: {discussion_summary}",
                 f"Diff truncated: {str(truncated_flag).lower()}",
             ]
             if compare.truncation_reason:
@@ -929,6 +935,10 @@ def fetch_pending_review(
             lines.append(f"Remaining queue ({len(remaining)}): {remaining_summary}")
             return lines
 
+        discussion_summary = summarize_discussion_since_last_review(
+            selected.comments,
+            trusted_bot_authors=trusted_authors,
+        )
         output_max_chars, output_max_bytes = _resolve_output_budgets(max_diff_chars)
         next_step = _build_next_step(diff_truncated)
         prompt_body = _build_prompt_body(built)

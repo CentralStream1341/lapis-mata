@@ -2234,3 +2234,104 @@ def test_fetch_pending_review_paging_validation_and_empty_match_guards(tmp_path:
     assert "too small" in tight_err
     assert "Next step:" in tight_err
     assert read_token not in tight_err
+
+
+def test_fetch_pending_review_reports_discussion_since_last_review_without_extra_calls(
+    tmp_path: Path,
+) -> None:
+    cred_dir = _write_review_credentials(
+        tmp_path / "creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    read_token = "ghs_discussionSummaryToken123456"
+    b64_agents = base64.b64encode(b"# Base AGENTS\n").decode("ascii")
+    compare_path = (
+        f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}"
+    )
+
+    def _build_routes(
+        comments: list[dict[str, object]],
+    ) -> dict[tuple[str, str], list[RouteResponse]]:
+        return {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/23"): [
+                _json_bytes(_pr_payload(number=23, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/23/comments?per_page=100&page=1"): [
+                _json_bytes(comments)
+            ],
+            ("GET", compare_path): [
+                _json_bytes(
+                    {
+                        "files": [
+                            {
+                                "filename": "a.py",
+                                "status": "added",
+                                "additions": 1,
+                                "deletions": 0,
+                                "patch": "@@ -0,0 +1,1 @@\n+x = 1\n",
+                            }
+                        ]
+                    }
+                )
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [_json_bytes({"type": "file", "encoding": "base64", "content": b64_agents})],
+        }
+
+    with_discussion_comments: list[dict[str, object]] = [
+        {
+            "body": (
+                "<!-- lapis-mata-review: sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->\nRound 1"
+            ),
+            "user": {"login": "lapis-mata-bot[bot]"},
+            "author_association": "NONE",
+        },
+        {
+            "body": (
+                "<!-- lapis-mata-dev-response: "
+                "sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->\nFixed"
+            ),
+            "user": {"login": "lapis-mata-bot[bot]"},
+            "author_association": "NONE",
+        },
+        {
+            "body": "Please double-check edge case.",
+            "user": {"login": "CentralStream1341"},
+            "author_association": "OWNER",
+        },
+        {
+            "body": "Stranger noise ignored",
+            "user": {"login": "stranger"},
+            "author_association": "NONE",
+        },
+    ]
+    client_disc, handler_disc = _make_offline_client(_build_routes(with_discussion_comments))
+    out_disc = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=23,
+        credentials_dir=cred_dir,
+        api_client=client_disc,
+    )
+    assert out_disc.startswith("Status: PENDING\n")
+    assert (
+        "Discussion since last review: 1 dev_response, 1 human "
+        "(use list_pr_timeline / fetch_pr_timeline_entry to inspect)"
+    ) in out_disc
+    assert sum(1 for req in handler_disc.requests if "/comments" in req[1]) == 1, (
+        "Must reuse already-fetched comments without extra API calls"
+    )
+
+    client_none, _ = _make_offline_client(_build_routes([]))
+    out_none = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=23,
+        credentials_dir=cred_dir,
+        api_client=client_none,
+    )
+    assert "Discussion since last review: 0 new" in out_none

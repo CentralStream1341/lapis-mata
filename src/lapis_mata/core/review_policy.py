@@ -24,9 +24,11 @@ HARD_MAX_DIFF_CHARS: int = 200_000
 MAX_PR_COMMENT_CHARS: int = 60_000
 MARKER_PREFIX: str = "<!-- lapis-mata-review: sha="
 MARKER_SUFFIX: str = " -->"
+TRUSTED_HUMAN_ASSOCIATIONS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _SHA_MARKER_LINE_RE = re.compile(r"^<!-- lapis-mata-review: sha=([0-9a-fA-F]{7,40}) -->$")
+_DEV_MARKER_LINE_RE = re.compile(r"^<!-- lapis-mata-dev-response: sha=([0-9a-fA-F]{7,40}) -->$")
 _SPOOFED_MARKER_RE = re.compile(r"<!--\s*lapis-mata-review\b", re.IGNORECASE)
 _OPEN_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _CLOSE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
@@ -191,8 +193,11 @@ def _neutralize_marker_spoofing(text: str) -> str:
     return _SPOOFED_MARKER_RE.sub("[lapis-mata-review-marker-escaped]", text)
 
 
-def extract_reviewed_sha(comment_body: str) -> str | None:
-    """Extract the reviewed commit SHA from a LapisMata marker outside fenced code blocks."""
+def _extract_marker_sha_outside_fences(
+    comment_body: str,
+    marker_re: re.Pattern[str],
+) -> str | None:
+    """Extract a SHA from a standalone marker line outside fenced code blocks."""
     in_fence = False
     fence_char = ""
     fence_len = 0
@@ -219,10 +224,56 @@ def extract_reviewed_sha(comment_body: str) -> str | None:
                     fence_len = 0
             continue
 
-        match = _SHA_MARKER_LINE_RE.match(raw_line.strip())
+        match = marker_re.match(raw_line.strip())
         if match:
             return match.group(1).lower()
     return None
+
+
+def extract_reviewed_sha(comment_body: str) -> str | None:
+    """Extract the reviewed commit SHA from a LapisMata marker outside fenced code blocks."""
+    return _extract_marker_sha_outside_fences(comment_body, _SHA_MARKER_LINE_RE)
+
+
+def extract_dev_response_sha(comment_body: str) -> str | None:
+    """Extract the commit SHA from a dev-response marker outside fenced code blocks."""
+    return _extract_marker_sha_outside_fences(comment_body, _DEV_MARKER_LINE_RE)
+
+
+def summarize_discussion_since_last_review(
+    comments: Sequence[ReviewCommentRecord],
+    *,
+    trusted_bot_authors: Collection[str],
+) -> str:
+    """Summarize trusted dev_response and human comments posted after the last review."""
+    trusted_lower = {author.strip().lower() for author in trusted_bot_authors if author.strip()}
+    dev_after = 0
+    human_after = 0
+
+    for comment in comments:
+        login_lower = comment.author_login.strip().lower()
+        if login_lower in trusted_lower:
+            if extract_reviewed_sha(comment.body) is not None:
+                dev_after = 0
+                human_after = 0
+            elif extract_dev_response_sha(comment.body) is not None:
+                dev_after += 1
+        elif (
+            login_lower
+            and not login_lower.endswith("[bot]")
+            and comment.author_association.strip().upper() in TRUSTED_HUMAN_ASSOCIATIONS
+        ):
+            human_after += 1
+
+    if dev_after == 0 and human_after == 0:
+        return "0 new"
+
+    parts: list[str] = []
+    if dev_after:
+        parts.append(f"{dev_after} dev_response")
+    if human_after:
+        parts.append(f"{human_after} human")
+    return f"{', '.join(parts)} (use list_pr_timeline / fetch_pr_timeline_entry to inspect)"
 
 
 def _iter_eligible_comment_bodies(

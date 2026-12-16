@@ -9,12 +9,15 @@ from lapis_mata import __version__
 from lapis_mata.core import (
     DEFAULT_PULL_REVIEWER_MODEL_LABEL,
     DEFAULT_REVIEW_FETCH_DIFF_CHARS,
+    DEFAULT_TIMELINE_PER_PAGE,
     format_error,
     redact_secrets,
 )
 from lapis_mata.core import fetch_pending_review as fetch_pending_review_core
 from lapis_mata.core import fetch_pr_review_feedback as fetch_pr_review_feedback_core
+from lapis_mata.core import fetch_pr_timeline_entry as fetch_pr_timeline_entry_core
 from lapis_mata.core import inspect_workspace as inspect_workspace_core
+from lapis_mata.core import list_pr_timeline as list_pr_timeline_core
 from lapis_mata.core import post_dev_response as post_dev_response_core
 from lapis_mata.core import post_review_result as post_review_result_core
 from lapis_mata.core import submit_for_review as submit_for_review_core
@@ -279,6 +282,114 @@ def post_review_result(
         )
 
 
+def list_pr_timeline(
+    cwd: str = "",
+    repo: str = "",
+    pr_number: int = 0,
+    page: int = 1,
+    per_page: int = DEFAULT_TIMELINE_PER_PAGE,
+    newest_first: bool = True,
+) -> str:
+    """List paged PR audit timeline entries with 1-line previews and role-post counts."""
+    try:
+        return list_pr_timeline_core(
+            cwd=cwd,
+            repo=repo,
+            pr_number=pr_number,
+            page=page,
+            per_page=per_page,
+            newest_first=newest_first,
+            allow_cwd=True,
+        )
+    except Exception as exc:
+        logger.error("Unexpected error in list_pr_timeline: %s", redact_secrets(str(exc)))
+        return format_error(
+            "Unexpected failure while listing PR timeline.",
+            "Inspect server stderr logs and GitHub App permissions, then retry.",
+            detail=str(exc),
+        )
+
+
+def fetch_pr_timeline_entry(
+    cwd: str = "",
+    repo: str = "",
+    pr_number: int = 0,
+    index: int = -1,
+) -> str:
+    """Fetch a single PR audit timeline entry body by index (0=PR body, 1..N or -1..-N)."""
+    try:
+        return fetch_pr_timeline_entry_core(
+            cwd=cwd,
+            repo=repo,
+            pr_number=pr_number,
+            index=index,
+            allow_cwd=True,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in fetch_pr_timeline_entry: %s",
+            redact_secrets(str(exc)),
+        )
+        return format_error(
+            "Unexpected failure while fetching PR timeline entry.",
+            "Inspect server stderr logs and GitHub App permissions, then retry.",
+            detail=str(exc),
+        )
+
+
+def list_pr_timeline_reviewer(
+    repo: str,
+    pr_number: int,
+    page: int = 1,
+    per_page: int = DEFAULT_TIMELINE_PER_PAGE,
+    newest_first: bool = True,
+) -> str:
+    """List paged PR audit timeline entries via GitHub API only (reviewer role)."""
+    try:
+        return list_pr_timeline_core(
+            cwd="",
+            repo=repo,
+            pr_number=pr_number,
+            page=page,
+            per_page=per_page,
+            newest_first=newest_first,
+            allow_cwd=False,
+        )
+    except Exception as exc:
+        logger.error("Unexpected error in list_pr_timeline: %s", redact_secrets(str(exc)))
+        return format_error(
+            "Unexpected failure while listing PR timeline.",
+            "Inspect server stderr logs and GitHub App permissions, then retry.",
+            detail=str(exc),
+        )
+
+
+def fetch_pr_timeline_entry_reviewer(
+    repo: str,
+    pr_number: int,
+    index: int = -1,
+) -> str:
+    """Fetch a single PR audit timeline entry body via GitHub API only (reviewer role)."""
+    try:
+        return fetch_pr_timeline_entry_core(
+            cwd="",
+            repo=repo,
+            pr_number=pr_number,
+            index=index,
+            allow_cwd=False,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in fetch_pr_timeline_entry: %s",
+            redact_secrets(str(exc)),
+        )
+        return format_error(
+            "Unexpected failure while fetching PR timeline entry.",
+            "Inspect server stderr logs and GitHub App permissions, then retry.",
+            detail=str(exc),
+        )
+
+
 def create_server(role: ServerRole | None = None) -> MCPServer:
     """Create an MCPServer instance registering only the tools allowed for `role`."""
     effective_role = resolve_server_role() if role is None else resolve_server_role(role)
@@ -290,9 +401,14 @@ def create_server(role: ServerRole | None = None) -> MCPServer:
         server.add_tool(validate_decision_table)
         server.add_tool(fetch_pr_review_feedback)
         server.add_tool(post_dev_response)
+        server.add_tool(list_pr_timeline)
+        server.add_tool(fetch_pr_timeline_entry)
     if effective_role in {"all", "reviewer"}:
         server.add_tool(fetch_pending_review)
         server.add_tool(post_review_result)
+    if effective_role == "reviewer":
+        server.add_tool(list_pr_timeline_reviewer, name="list_pr_timeline")
+        server.add_tool(fetch_pr_timeline_entry_reviewer, name="fetch_pr_timeline_entry")
     return server
 
 

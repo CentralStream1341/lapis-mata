@@ -59,6 +59,7 @@ description: LapisMata リポジトリでの機能開発、Non-Goals 整理、va
 ### Step 7: 敵対的レビュー対応と引き継ぎ
 - 実装セッションは `LAPIS_MATA_ROLE=dev` で運用し、独立した PR 敵対的レビューは別セッションの [lapis-mata-reviewer](../lapis-mata-reviewer/SKILL.md)（`LAPIS_MATA_ROLE=reviewer`）へ委ねる（自己レビュー回避のため、開発側から `post_review_result` を呼び出さない）。
 - レビュー結果やメンテナの追記事項を確認したい場合は、`fetch_pr_review_feedback(cwd="/workspaces/lapis-mata")`（読み取り専用 `pull_requests: read`）を使用して信頼済みレビューラウンドとメンテナコメントを取得する。
+- 長期化した PR の全やり取り（`#0` PR 本体、自分の `dev_response`、レビュー、メンテナコメント）をページング付きで辿りたい場合や、前回の `dev_response` 以降に新規投稿があるか確認したい場合は、`list_pr_timeline(cwd="/workspaces/lapis-mata")` と `fetch_pr_timeline_entry(cwd="/workspaces/lapis-mata", index=...)` を使用する。
 - 別セッションの敵対的レビューで欠陥や抜け漏れが指摘された場合は、まず失敗を再現するテストを追加してから本体を修正し、`uv run poe check` 再通過後に同一ブランチへ追加コミットを `submit_for_review` で反映する。
 - 修正意図や指摘事項への回答を PR 監査ログへ残す場合は、`post_dev_response`（`pull_requests: write`、独立レビュー完了マーカーとは別の `<!-- lapis-mata-dev-response: sha=... -->` マーカーを使用）を追記し、レビュー結果との追跡性を保つ。
 - LGTM 後、人間による Squash Merge と次 PR 用ブランチ作成コマンドを提示して引き継ぐ。
