@@ -4,6 +4,7 @@ import base64
 import http.client
 import io
 import json
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -16,6 +17,7 @@ from lapis_mata.core import (
     DEFAULT_PULL_REVIEWER_MODEL_LABEL,
     DEFAULT_PULL_REVIEWER_PROVIDER,
     MAX_OUTPUT_CHARS,
+    MAX_REVIEW_FETCH_OUTPUT_CHARS,
     REVIEW_FETCH_MAX_DIFF_CHARS,
     REVIEW_READ_PERMISSIONS,
     REVIEW_WRITE_PERMISSIONS,
@@ -40,6 +42,7 @@ from lapis_mata.core.github_auth import (
     mint_installation_token,
     resolve_app_bot_login,
 )
+from lapis_mata.core.review_queue import _format_bounded_pending_output
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 QUEUE_SPEC_REL_PATH = "specs/review_queue_policy.json"
@@ -127,7 +130,7 @@ class _RouteHTTPHandler(urllib.request.BaseHandler):
         queue = self._routes.get((method, path))
         if not queue:
             raise AssertionError(f"Unexpected GitHub API request: {method} {path}")
-        item = queue.pop(0) if len(queue) > 1 else queue[0]
+        item = queue.pop(0)
         if isinstance(item, Exception):
             raise item
         if isinstance(item, tuple):
@@ -295,6 +298,34 @@ def test_github_auth_review_config_bot_login_and_custom_permissions(tmp_path: Pa
     with pytest.raises(GitHubAuthError, match="overly permissive permissions") as perm_exc:
         load_github_app_config_for_review(credentials_dir=bad_dir)
     assert "chmod 600" in perm_exc.value.next_step
+
+    bad_key_dir = _write_review_credentials(
+        tmp_path / "bad-key-creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+        key_mode=0o644,
+    )
+    with pytest.raises(GitHubAuthError, match="overly permissive permissions"):
+        load_github_app_config_for_review(credentials_dir=bad_key_dir)
+
+    # Empty or non-string bot_login is rejected.
+    blank_bot_dir = _write_review_credentials(
+        tmp_path / "blank-bot-creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+        bot_login="   ",
+    )
+    with pytest.raises(GitHubAuthError, match="non-empty string"):
+        load_github_app_config_for_review(credentials_dir=blank_bot_dir)
+
+    non_str_bot_dir = _write_review_credentials(
+        tmp_path / "non-str-bot-creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    non_str_cfg = non_str_bot_dir / "github-app.json"
+    non_str_payload = json.loads(non_str_cfg.read_text(encoding="utf-8"))
+    non_str_payload["bot_login"] = 123
+    non_str_cfg.write_text(json.dumps(non_str_payload), encoding="utf-8")
+    with pytest.raises(GitHubAuthError, match="non-empty string"):
+        load_github_app_config_for_review(credentials_dir=non_str_bot_dir)
 
 
 def test_github_api_compare_base_file_and_comment_pagination_guards() -> None:
@@ -771,7 +802,7 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
     )
     assert "[!WARNING]" in comment_req_body  # Promoted from changed_files=350 >= 300!
 
-    # 4. TOCTOU checks: stale SHA, duplicate SHA, closed PR, fork PR.
+    # 4. TOCTOU checks: stale SHA, duplicate SHA, closed PR, fork PR, deleted fork, draft PR.
     ok_json = '{"verdict":"LGTM","summary":"問題ありません。","strengths":[],"findings":[]}'
 
     stale_client, stale_handler = _make_offline_client(
@@ -830,6 +861,62 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
     assert "already_reviewed_sha" in dup_out
     assert all(not (m == "POST" and p.endswith("/comments")) for m, p, _ in dup_handler.requests)
 
+    for toctou_label, toctou_pr_payload, expected_prefix, expected_reason in [
+        (
+            "closed PR",
+            _pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA, state="closed"),
+            "ERROR:",
+            "pr_not_open",
+        ),
+        (
+            "cross-repo fork PR",
+            _pr_payload(
+                number=4,
+                head_sha=SAMPLE_HEAD_SHA,
+                head_repo_full_name="evil/lapis-mata",
+                head_repo_id=9999,
+            ),
+            "ERROR:",
+            "fork_pr",
+        ),
+        (
+            "deleted fork PR",
+            _pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA, head_repo_full_name=None),
+            "ERROR:",
+            "fork_pr",
+        ),
+        (
+            "draft PR",
+            _pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA, draft=True),
+            "Status: SKIPPED\n",
+            "draft_pr",
+        ),
+    ]:
+        toctou_client, toctou_handler = _make_offline_client(
+            {
+                ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+                ("POST", "/app/installations/554433/access_tokens"): [
+                    _json_bytes({"token": write_token})
+                ],
+                ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                    _json_bytes(toctou_pr_payload)
+                ],
+            }
+        )
+        toctou_out = post_review_result(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            review_json=ok_json,
+            credentials_dir=cred_dir,
+            api_client=toctou_client,
+        )
+        assert toctou_out.startswith(expected_prefix), f"{toctou_label}: {toctou_out}"
+        assert expected_reason in toctou_out, f"{toctou_label}: {toctou_out}"
+        assert all(
+            not (m == "POST" and p.endswith("/comments")) for m, p, _ in toctou_handler.requests
+        )
+
     # 5. Bot login mismatch in POST response emits visible warning.
     warn_client, _ = _make_offline_client(
         {
@@ -877,3 +964,272 @@ def test_fetch_pending_review_validates_inputs_and_bounds_output() -> None:
     bad_max = fetch_pending_review(max_diff_chars=REVIEW_FETCH_MAX_DIFF_CHARS + 1)
     assert bad_max.startswith("ERROR:")
     assert len(bad_max) <= MAX_OUTPUT_CHARS
+
+
+def test_fetch_pending_review_preserves_nonce_closing_tag_on_45k_truncation_and_http_406(
+    tmp_path: Path,
+) -> None:
+    cred_dir = _write_review_credentials(
+        tmp_path / "creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    read_token = "ghs_largeFetchToken1234567890"
+    raw_agents_bytes = ("# Base AGENTS\n" + ("G" * 12_000)).encode("utf-8")
+    b64_agents = base64.b64encode(raw_agents_bytes).decode("ascii")
+    huge_patch = "+" + ("D" * 29_500)
+
+    # 1. Payload > MAX_REVIEW_FETCH_OUTPUT_CHARS (45k): shrink diff while keeping closing tag.
+    client_large, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(
+                    _pr_payload(
+                        number=4,
+                        head_sha=SAMPLE_HEAD_SHA,
+                        body="B" * 8_000,
+                    )
+                )
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "files": [
+                            {
+                                "filename": "src/large.py",
+                                "status": "modified",
+                                "additions": 1,
+                                "deletions": 0,
+                                "patch": huge_patch,
+                            }
+                        ]
+                    }
+                )
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(raw_agents_bytes),
+                        "content": b64_agents,
+                    }
+                )
+            ],
+        }
+    )
+    out_large = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        credentials_dir=cred_dir,
+        api_client=client_large,
+    )
+    assert out_large.startswith("Status: PENDING\n")
+    assert len(out_large) <= MAX_REVIEW_FETCH_OUTPUT_CHARS
+    assert "Diff truncated: true\n" in out_large
+    assert "diff_truncated=true" in out_large
+    nonce_match = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', out_large)
+    assert nonce_match is not None
+    closing_tag = f'</UNTRUSTED_PR_DIFF nonce="{nonce_match.group(1)}">'
+    assert closing_tag in out_large
+    assert out_large.index(closing_tag) < out_large.index("\nNext step:")
+
+    # 2. HTTP 406 on compare API degrades cleanly inside fetch_pending_review with truncation note.
+    client_406, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}",
+            ): [
+                _http_error(
+                    f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}",
+                    406,
+                    "Sorry, this diff is taking too long to generate.",
+                )
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _http_error(
+                    f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+                    404,
+                    "Not Found",
+                )
+            ],
+        }
+    )
+    out_406 = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        credentials_dir=cred_dir,
+        api_client=client_406,
+    )
+    assert out_406.startswith("Status: PENDING\n")
+    assert "Diff truncated: true\n" in out_406
+    assert "Diff truncation note:" in out_406
+    assert "406" in out_406
+    assert len(out_406) <= MAX_REVIEW_FETCH_OUTPUT_CHARS
+    nonce_406 = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', out_406)
+    assert nonce_406 is not None
+    assert f'</UNTRUSTED_PR_DIFF nonce="{nonce_406.group(1)}">' in out_406
+
+    # 3. Direct safety-net check preserves closing tag under a tight output cap.
+    tight_opening = '<UNTRUSTED_PR_DIFF nonce="0123456789abcdef0123456789abcdef">'
+    tight_closing = '</UNTRUSTED_PR_DIFF nonce="0123456789abcdef0123456789abcdef">'
+    bounded = _format_bounded_pending_output(
+        header_lines=["Status: PENDING", "Diff truncated: true"],
+        prompt_body=f"{tight_opening}\n{'X' * 800}\n{tight_closing}",
+        footer_line="Next step: call post_review_result.",
+        secrets=[],
+        max_chars=500,
+        closing_tag=tight_closing,
+    )
+    assert len(bounded) <= 500
+    assert tight_closing in bounded
+    assert bounded.index(tight_closing) < bounded.index("\nNext step:")
+
+
+def test_fetch_pending_review_repo_omission_and_explicit_pr_skips(tmp_path: Path) -> None:
+    read_token = "ghs_branchCoverageToken12345"
+    b64_agents = base64.b64encode(b"# Base AGENTS\n").decode("ascii")
+
+    # 1. Omitting `repo` with `pr_number > 0` auto-resolves sole allowed repo.
+    single_creds = _write_review_credentials(
+        tmp_path / "single-creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    client_single, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}",
+            ): [_json_bytes({"files": []})],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(b"# Base AGENTS\n"),
+                        "content": b64_agents,
+                    }
+                )
+            ],
+        }
+    )
+    single_out = fetch_pending_review(
+        repo="",
+        pr_number=4,
+        credentials_dir=single_creds,
+        api_client=client_single,
+    )
+    assert single_out.startswith("Status: PENDING\n")
+    assert "Repository: CentralStream1341/lapis-mata\n" in single_out
+
+    # 2. Omitting `repo` with `pr_number > 0` across multiple repos fails without API calls.
+    multi_creds = _write_review_credentials(
+        tmp_path / "multi-creds",
+        allowed_repositories=["CentralStream1341/lapis-mata", "CentralStream1341/other-app"],
+    )
+    client_multi, handler_multi = _make_offline_client({})
+    multi_out = fetch_pending_review(
+        repo="",
+        pr_number=4,
+        credentials_dir=multi_creds,
+        api_client=client_multi,
+    )
+    assert multi_out.startswith("ERROR:")
+    assert "`repo` is required" in multi_out
+    assert "Next step:" in multi_out
+    assert handler_multi.requests == []
+
+    # 3. Explicit pr_number skips or rejects closed, draft, and already-reviewed PRs cleanly.
+    skip_scenarios: list[tuple[str, dict[str, object], list[dict[str, object]], str, str]] = [
+        (
+            "closed",
+            _pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA, state="closed"),
+            [],
+            "ERROR:",
+            "pr_not_open",
+        ),
+        (
+            "draft",
+            _pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA, draft=True),
+            [],
+            "Status: SKIPPED\n",
+            "draft_pr",
+        ),
+        (
+            "already_reviewed",
+            _pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA),
+            [
+                {
+                    "body": f"<!-- lapis-mata-review: sha={SAMPLE_HEAD_SHA} -->\nRound 1",
+                    "user": {"login": "lapis-mata-bot[bot]"},
+                }
+            ],
+            "Status: SKIPPED\n",
+            "already_reviewed_sha",
+        ),
+    ]
+    for (
+        skip_label,
+        skip_pr_payload,
+        comments_payload,
+        expected_prefix,
+        expected_reason,
+    ) in skip_scenarios:
+        routes: dict[tuple[str, str], list[RouteResponse]] = {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [_json_bytes(skip_pr_payload)],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes(comments_payload)
+            ],
+        }
+        client_skip, _ = _make_offline_client(routes)
+        skip_out = fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            credentials_dir=single_creds,
+            api_client=client_skip,
+        )
+        assert skip_out.startswith(expected_prefix), f"{skip_label}: {skip_out}"
+        assert expected_reason in skip_out, f"{skip_label}: {skip_out}"

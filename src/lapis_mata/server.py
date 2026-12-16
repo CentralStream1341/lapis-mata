@@ -224,7 +224,7 @@ def create_server(role: ServerRole | None = None) -> MCPServer:
     return server
 
 
-mcp = create_server()
+mcp = create_server(role="all")
 
 
 def main() -> None:

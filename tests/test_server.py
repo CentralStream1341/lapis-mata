@@ -790,3 +790,244 @@ def test_review_queue_server_wrappers_redact_unexpected_exceptions(
         assert "Next step:" in res
     assert secret not in caplog.text
     assert "[REDACTED]" in caplog.text
+
+
+def test_mcp_cli_invalid_lapis_mata_role_exits_2_without_stdout(tmp_path: Path) -> None:
+    child_env = os.environ.copy()
+    child_env[ROLE_ENV_VAR] = "admin"
+    result = subprocess.run(
+        [_resolve_cli_command()],
+        cwd=tmp_path,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert ROLE_ENV_VAR in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Path) -> None:
+    missing_creds = tmp_path / "missing-creds"
+
+    async def _run_reviewer_calls() -> tuple[int, list[str], str]:
+        child_env = os.environ.copy()
+        child_env[ROLE_ENV_VAR] = "reviewer"
+        child_env["HOME"] = str(tmp_path)
+        child_env["LAPIS_MATA_CREDENTIALS_DIR"] = str(missing_creds)
+        proc = await asyncio.create_subprocess_exec(
+            _resolve_cli_command(),
+            cwd=tmp_path,
+            env=child_env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=1024 * 1024,
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        raw_lines: list[str] = []
+
+        async def _send_and_read(payload: dict[str, object]) -> None:
+            assert proc.stdin is not None
+            assert proc.stdout is not None
+            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            raw_lines.append((await proc.stdout.readline()).decode("utf-8"))
+
+        try:
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "review-stdio-test", "version": "0.0.1"},
+                    },
+                }
+            )
+            proc.stdin.write(
+                (
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+                ).encode("utf-8")
+            )
+            await proc.stdin.drain()
+
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "fetch_pending_review", "arguments": {}},
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "post_review_result",
+                        "arguments": {
+                            "repo": "owner/repo",
+                            "pr_number": 1,
+                            "head_sha": "abcdef1",
+                            "review_json": "## LGTM",
+                        },
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "post_review_result",
+                        "arguments": {
+                            "repo": "owner/repo",
+                            "pr_number": 1,
+                            "head_sha": "abcdef1",
+                            "review_json": "{not-json",
+                        },
+                    },
+                }
+            )
+
+            proc.stdin.close()
+            await proc.stdin.wait_closed()
+            remaining_stdout = (await proc.stdout.read()).decode("utf-8")
+            stderr_text = (await proc.stderr.read()).decode("utf-8")
+            returncode = await proc.wait()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+        if remaining_stdout:
+            raw_lines.extend(remaining_stdout.splitlines(keepends=True))
+        return returncode, raw_lines, stderr_text
+
+    returncode, raw_lines, stderr_text = asyncio.run(
+        asyncio.wait_for(_run_reviewer_calls(), timeout=20.0)
+    )
+    assert returncode == 0, f"CLI exited {returncode}:\n{stderr_text}"
+    parsed_by_id: dict[object, dict[str, object]] = {}
+    for raw_line in raw_lines:
+        assert raw_line.strip(), f"Unexpected blank or non-JSON line on stdout: {raw_line!r}"
+        payload = json.loads(raw_line)
+        assert isinstance(payload, dict)
+        assert payload.get("jsonrpc") == "2.0"
+        if "id" in payload:
+            parsed_by_id[payload["id"]] = payload
+
+    for resp_id in (2, 3, 4):
+        result_obj = parsed_by_id[resp_id]["result"]
+        assert isinstance(result_obj, dict)
+        assert not result_obj.get("isError")
+        content = result_obj["content"]
+        assert isinstance(content, list)
+        text = "\n".join(
+            str(item["text"])
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        assert text.startswith("ERROR:")
+        assert "Next step:" in text
+
+    async def _run_dev_rejected_call() -> tuple[int, list[str], str]:
+        child_env = os.environ.copy()
+        child_env[ROLE_ENV_VAR] = "dev"
+        child_env["HOME"] = str(tmp_path)
+        child_env["LAPIS_MATA_CREDENTIALS_DIR"] = str(missing_creds)
+        proc = await asyncio.create_subprocess_exec(
+            _resolve_cli_command(),
+            cwd=tmp_path,
+            env=child_env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+        raw_lines_dev: list[str] = []
+
+        async def _send_and_read(payload: dict[str, object]) -> None:
+            assert proc.stdin is not None
+            assert proc.stdout is not None
+            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            raw_lines_dev.append((await proc.stdout.readline()).decode("utf-8"))
+
+        try:
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "dev-role-test", "version": "0.0.1"},
+                    },
+                }
+            )
+            proc.stdin.write(
+                (
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+                ).encode("utf-8")
+            )
+            await proc.stdin.drain()
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "post_review_result",
+                        "arguments": {
+                            "repo": "owner/repo",
+                            "pr_number": 1,
+                            "head_sha": "abcdef1",
+                            "review_json": "{}",
+                        },
+                    },
+                }
+            )
+            proc.stdin.close()
+            await proc.stdin.wait_closed()
+            remaining_stdout = (await proc.stdout.read()).decode("utf-8")
+            stderr_dev = (await proc.stderr.read()).decode("utf-8")
+            rc_dev = await proc.wait()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if remaining_stdout:
+            raw_lines_dev.extend(remaining_stdout.splitlines(keepends=True))
+        return rc_dev, raw_lines_dev, stderr_dev
+
+    rc_dev, raw_lines_dev, stderr_dev = asyncio.run(
+        asyncio.wait_for(_run_dev_rejected_call(), timeout=20.0)
+    )
+    assert rc_dev == 0, f"CLI exited {rc_dev}:\n{stderr_dev}"
+    dev_by_id: dict[object, dict[str, object]] = {}
+    for raw_line in raw_lines_dev:
+        assert raw_line.strip()
+        payload = json.loads(raw_line)
+        assert isinstance(payload, dict)
+        if "id" in payload:
+            dev_by_id[payload["id"]] = payload
+    call_resp = dev_by_id[2]
+    res_field = call_resp.get("result")
+    assert "error" in call_resp or (isinstance(res_field, dict) and bool(res_field.get("isError")))
