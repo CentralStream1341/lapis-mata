@@ -56,6 +56,7 @@ description: LapisMata リポジトリでの機能開発、Non-Goals 整理、va
 4. `CODEOWNERS` 対象パス（`/.github/`、`/.agents/`、`/AGENTS.md`、`/pyproject.toml`、`/uv.lock`、`/typings/`、およびガードテスト群）を含む場合は PR 本文に明記する。
 
 ### Step 7: 敵対的レビュー対応と引き継ぎ
+- 実装セッションは `LAPIS_MATA_ROLE=dev` で運用し、独立した PR 敵対的レビューは別セッションの [lapis-mata-reviewer](../lapis-mata-reviewer/SKILL.md)（`LAPIS_MATA_ROLE=reviewer`）へ委ねる（自己レビュー回避のため、開発側から `post_review_result` を呼び出さない）。
 - 別セッションの敵対的レビューで欠陥や抜け漏れが指摘された場合は、まず失敗を再現するテストを追加してから本体を修正し、`uv run poe check` 再通過後に同一ブランチへ追加コミットを `submit_for_review` で反映する。
 - LGTM 後、人間による Squash Merge と次 PR 用ブランチ作成コマンドを提示して引き継ぐ。
 
