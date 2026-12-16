@@ -290,8 +290,13 @@ def test_caller_adversarial_review_workflow_is_safe_and_decoupled_from_ci() -> N
         if wf_path == REUSABLE_WORKFLOW:
             assert "workflow_call:" in text
             assert re.search(r"(?m)^\s*pull_request\s*:", text) is None
+            on_match = re.search(r"(?ms)^on\s*:.*?(?=^\S|\Z)", text)
+            assert on_match is not None
+            assert re.search(r"\bpull_request\b", on_match.group(0)) is None
         else:
             assert "reusable-adversarial-review.yml" not in text
+            assert "run_adversarial_review.py" not in text
+            assert "GEMINI_API_KEY" not in text
 
 
 # ---------------------------------------------------------------------------

@@ -88,9 +88,12 @@ def test_lapis_mata_reviewer_skill_frontmatter_rules_and_links() -> None:
         "LAPIS_MATA_ROLE=dev",
         "run_command",
         "submit_for_review",
+        "~/.config/lapis-mata/",
         "UNTRUSTED_PR_METADATA",
         "UNTRUSTED_PR_DIFF",
         "REPOSITORY_GUIDELINES",
+        "30,000",
+        "REVIEW_FETCH_MAX_DIFF_CHARS",
         "must_fix",
         "REQUEST_CHANGES",
         "diff_truncated",
@@ -99,6 +102,10 @@ def test_lapis_mata_reviewer_skill_frontmatter_rules_and_links() -> None:
         "/schedule",
     ):
         assert required_token in body, f"Reviewer SKILL.md missing required token: {required_token}"
+
+    setup_text = SETUP_REF_FILE.read_text(encoding="utf-8")
+    assert "mcp_config.json" in setup_text
+    assert "role=all" in setup_text
 
     for doc_file in (REVIEWER_SKILL_FILE, SCHEMA_REF_FILE, SETUP_REF_FILE, EXECUTION_NOTES_FILE):
         _assert_relative_links_exist(doc_file)
