@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 from lapis_mata.core.redaction import redact_secrets, truncate_output
 
@@ -104,6 +104,8 @@ class ReviewFinding:
 @dataclass(frozen=True)
 class ReviewFindingInput:
     """Structured finding input for MCP `post_review_result`."""
+
+    __pydantic_config__: ClassVar[dict[str, object]] = {"extra": "forbid"}
 
     severity: FindingSeverity
     title: str

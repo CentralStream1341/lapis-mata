@@ -1417,8 +1417,9 @@ def test_mcp_cli_stdio_pr_timeline_tools_schema_and_role_isolation(tmp_path: Pat
 
 
 def test_mcp_cli_stdio_post_review_result_structured_schema(tmp_path: Path) -> None:
-    async def _get_post_review_props() -> set[str]:
+    async def _get_post_review_props() -> tuple[set[str], bool | None, dict[str, object]]:
         child_env = os.environ.copy()
+        child_env.pop("LAPIS_MATA_CHECK_ACTIVE", None)
         child_env[ROLE_ENV_VAR] = "reviewer"
         child_env["HOME"] = str(tmp_path)
         server_params = StdioServerParameters(
@@ -1432,14 +1433,46 @@ def test_mcp_cli_stdio_post_review_result_structured_schema(tmp_path: Path) -> N
         ):
             await session.initialize()
             tools_result = await session.list_tools()
+            props: set[str] | None = None
+            additional_props: bool | None = None
             for tool in tools_result.tools:
                 if tool.name == "post_review_result":
-                    props = tool.input_schema.get("properties", {})
-                    assert isinstance(props, dict)
-                    return set(props.keys())
-        raise AssertionError("post_review_result not found in reviewer tools")
+                    raw_props = tool.input_schema.get("properties", {})
+                    assert isinstance(raw_props, dict)
+                    props = set(raw_props.keys())
+                    defs = tool.input_schema.get("$defs", {})
+                    assert isinstance(defs, dict)
+                    finding_def = defs.get("ReviewFindingInput", {})
+                    assert isinstance(finding_def, dict)
+                    raw_add = finding_def.get("additionalProperties")
+                    additional_props = raw_add if isinstance(raw_add, bool) else None
+                    break
+            assert props is not None, "post_review_result not found in reviewer tools"
 
-    props = asyncio.run(asyncio.wait_for(_get_post_review_props(), timeout=15.0))
+            unknown_key_resp = await session.call_tool(
+                "post_review_result",
+                {
+                    "repo": "owner/repo",
+                    "pr_number": 1,
+                    "head_sha": "abcdef1",
+                    "verdict": "REQUEST_CHANGES",
+                    "summary": "総評",
+                    "findings": [
+                        {
+                            "severity": "optional",
+                            "title": "t",
+                            "rationale": "r",
+                            "suggestion": "s",
+                            "filepath": "typo.py",
+                        }
+                    ],
+                },
+            )
+            return props, additional_props, unknown_key_resp.model_dump(by_alias=True)
+
+    props, additional_props, unknown_key_resp = asyncio.run(
+        asyncio.wait_for(_get_post_review_props(), timeout=15.0)
+    )
     expected_props = {
         "repo",
         "pr_number",
@@ -1451,3 +1484,5 @@ def test_mcp_cli_stdio_post_review_result_structured_schema(tmp_path: Path) -> N
     }
     assert expected_props.issubset(props)
     assert "review_json" not in props
+    assert additional_props is False
+    assert unknown_key_resp.get("isError") is True

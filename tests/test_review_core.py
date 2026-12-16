@@ -16,8 +16,12 @@ from lapis_mata.core import (
     DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_MODEL,
     MAX_GEMINI_RESPONSE_BYTES,
+    MAX_REVIEW_FINDING_PATH_CHARS,
+    MAX_REVIEW_FINDING_TEXT_CHARS,
     MAX_REVIEW_FINDINGS_COUNT,
+    MAX_REVIEW_STRENGTH_CHARS,
     MAX_REVIEW_STRENGTHS_COUNT,
+    MAX_REVIEW_SUMMARY_CHARS,
     FallbackReviewProvider,
     GeminiReviewProvider,
     PromptDeliveryMode,
@@ -535,6 +539,9 @@ def test_build_adversarial_review_prompt_supports_mcp_tool_delivery_mode() -> No
     assert "post_review_result" in mcp_prompt.system_prompt
     assert "verdict" in mcp_prompt.system_prompt
     assert "findings" in mcp_prompt.system_prompt
+    assert "省略または `0`" in mcp_prompt.system_prompt
+    assert "null" not in mcp_prompt.system_prompt
+    assert "null" in direct.system_prompt
     assert "L<行番号>:" in direct.system_prompt
     assert "L<行番号>:" in mcp_prompt.system_prompt
     assert f'<UNTRUSTED_PR_METADATA nonce="{fixed_nonce}">' in mcp_prompt.system_prompt
@@ -1124,8 +1131,10 @@ def test_build_structured_review_result_validation_and_must_fix_downgrade() -> N
     for kwargs in (
         {"verdict": "SHIP_IT", "summary": "ok"},
         {"verdict": "LGTM", "summary": "   "},
+        {"verdict": "LGTM", "summary": "あ" * (MAX_REVIEW_SUMMARY_CHARS + 1)},
         {"verdict": "LGTM", "summary": "ok", "strengths": "not-a-list"},
         {"verdict": "LGTM", "summary": "ok", "strengths": ["ok", "  "]},
+        {"verdict": "LGTM", "summary": "ok", "strengths": ["あ" * (MAX_REVIEW_STRENGTH_CHARS + 1)]},
         {
             "verdict": "LGTM",
             "summary": "ok",
@@ -1172,6 +1181,39 @@ def test_build_structured_review_result_validation_and_must_fix_downgrade() -> N
             }
         ],
         [{"severity": "optional", "title": "", "rationale": "r", "suggestion": "s"}],
+        [
+            ReviewFindingInput(
+                severity="optional",
+                title="あ" * (MAX_REVIEW_FINDING_TEXT_CHARS + 1),
+                rationale="r",
+                suggestion="s",
+            )
+        ],
+        [
+            ReviewFindingInput(
+                severity="optional",
+                title="t",
+                rationale="あ" * (MAX_REVIEW_FINDING_TEXT_CHARS + 1),
+                suggestion="s",
+            )
+        ],
+        [
+            ReviewFindingInput(
+                severity="optional",
+                title="t",
+                rationale="r",
+                suggestion="あ" * (MAX_REVIEW_FINDING_TEXT_CHARS + 1),
+            )
+        ],
+        [
+            ReviewFindingInput(
+                severity="optional",
+                title="t",
+                rationale="r",
+                suggestion="s",
+                file_path="a" * (MAX_REVIEW_FINDING_PATH_CHARS + 1),
+            )
+        ],
         [
             ReviewFindingInput(severity="optional", title="t", rationale="r", suggestion="s")
             for _ in range(MAX_REVIEW_FINDINGS_COUNT + 1)
