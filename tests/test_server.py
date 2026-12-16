@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -17,9 +18,14 @@ from lapis_mata import __version__
 from lapis_mata import server as server_module
 from lapis_mata.core import MAX_OUTPUT_CHARS
 from lapis_mata.server import (
+    ROLE_ENV_VAR,
+    create_server,
     ensure_stderr_logging,
+    fetch_pending_review,
     inspect_workspace,
     ping,
+    post_review_result,
+    resolve_server_role,
     submit_for_review,
     validate_decision_table,
 )
@@ -669,3 +675,118 @@ def test_mcp_cli_raw_stdout_with_validate_decision_table_z3_paths(tmp_path: Path
 
     ping_text = _extract_tool_text(10)
     assert f"pong (lapis-mata {__version__})" in ping_text
+
+
+def test_resolve_server_role_and_create_server_tool_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ROLE_ENV_VAR, raising=False)
+    assert resolve_server_role() == "all"
+    assert resolve_server_role("") == "all"
+    assert resolve_server_role(" DEV ") == "dev"
+    assert resolve_server_role("reviewer") == "reviewer"
+
+    with pytest.raises(ValueError, match=ROLE_ENV_VAR):
+        resolve_server_role("admin")
+
+    async def _list_tool_names(role: server_module.ServerRole) -> set[str]:
+        srv = create_server(role=role)
+        tools = await srv.list_tools()
+        return {tool.name for tool in tools}
+
+    all_tools = asyncio.run(_list_tool_names("all"))
+    dev_tools = asyncio.run(_list_tool_names("dev"))
+    reviewer_tools = asyncio.run(_list_tool_names("reviewer"))
+
+    assert all_tools == {
+        "ping",
+        "inspect_workspace",
+        "submit_for_review",
+        "validate_decision_table",
+        "fetch_pending_review",
+        "post_review_result",
+    }
+    assert dev_tools == {
+        "ping",
+        "inspect_workspace",
+        "submit_for_review",
+        "validate_decision_table",
+    }
+    assert reviewer_tools == {
+        "ping",
+        "fetch_pending_review",
+        "post_review_result",
+    }
+
+
+@pytest.mark.parametrize(
+    ("role_env", "expected_tools", "forbidden_tools"),
+    [
+        (
+            "dev",
+            {"ping", "inspect_workspace", "submit_for_review", "validate_decision_table"},
+            {"fetch_pending_review", "post_review_result"},
+        ),
+        (
+            "reviewer",
+            {"ping", "fetch_pending_review", "post_review_result"},
+            {"inspect_workspace", "submit_for_review", "validate_decision_table"},
+        ),
+    ],
+)
+def test_mcp_cli_honors_lapis_mata_role_over_stdio(
+    tmp_path: Path,
+    role_env: str,
+    expected_tools: set[str],
+    forbidden_tools: set[str],
+) -> None:
+    async def _run() -> set[str]:
+        child_env = os.environ.copy()
+        child_env[ROLE_ENV_VAR] = role_env
+        server_params = StdioServerParameters(
+            command=_resolve_cli_command(),
+            args=[],
+            env=child_env,
+        )
+        async with (
+            stdio_client(server_params) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+        ):
+            await session.initialize()
+            tools_result = await session.list_tools()
+            return {tool.name for tool in tools_result.tools}
+
+    tool_names = asyncio.run(asyncio.wait_for(_run(), timeout=15.0))
+    assert tool_names == expected_tools
+    assert tool_names.isdisjoint(forbidden_tools)
+
+
+def test_review_queue_server_wrappers_redact_unexpected_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "ghs_unexpected_review_wrapper_secret_12345"
+
+    def _boom(**_kwargs: object) -> str:
+        raise RuntimeError(f"boom with token={secret}")
+
+    monkeypatch.setattr(server_module, "fetch_pending_review_core", _boom)
+    monkeypatch.setattr(server_module, "post_review_result_core", _boom)
+
+    with caplog.at_level(logging.ERROR, logger="lapis_mata.server"):
+        fetch_res = fetch_pending_review(repo="o/r")
+        post_res = post_review_result(
+            repo="o/r",
+            pr_number=1,
+            head_sha="1111111",
+            review_json="{}",
+        )
+
+    for res in (fetch_res, post_res):
+        assert len(res) <= MAX_OUTPUT_CHARS
+        assert res.startswith("ERROR:")
+        assert secret not in res
+        assert "[REDACTED]" in res
+        assert "Next step:" in res
+    assert secret not in caplog.text
+    assert "[REDACTED]" in caplog.text

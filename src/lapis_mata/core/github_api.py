@@ -1,5 +1,7 @@
+import base64
 import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -9,13 +11,19 @@ from http.client import HTTPMessage
 from typing import IO
 
 from lapis_mata.core.redaction import redact_secrets
+from lapis_mata.core.review_policy import ReviewCommentRecord, normalize_commit_sha
 
 GITHUB_API_BASE_URL: str = "https://api.github.com"
 GITHUB_API_HOST: str = "api.github.com"
 GITHUB_API_VERSION: str = "2022-11-28"
 GITHUB_API_TIMEOUT_SECONDS: float = 30.0
-MAX_API_RESPONSE_BYTES: int = 1_048_576
+MAX_API_RESPONSE_BYTES: int = 2_097_152
+MAX_COMPARE_FILES_LIMIT: int = 300
+COMMENTS_PER_PAGE: int = 100
+PULLS_PER_PAGE: int = 100
 USER_AGENT: str = "lapis-mata"
+
+_LINK_NEXT_RE = re.compile(r'<[^>]+>\s*;\s*rel="next"', re.IGNORECASE)
 
 
 class GitHubAPIError(RuntimeError):
@@ -34,6 +42,36 @@ class PullRequestInfo:
     body: str
     state: str
     draft: bool
+
+
+@dataclass(frozen=True)
+class PullRequestDetail:
+    number: int
+    html_url: str
+    title: str
+    body: str
+    state: str
+    draft: bool
+    head_sha: str
+    base_sha: str
+    head_ref: str
+    base_ref: str
+    is_fork: bool
+    changed_files_count: int | None = None
+
+
+@dataclass(frozen=True)
+class CompareDiffResult:
+    diff: str
+    changed_files: tuple[str, ...]
+    truncated: bool
+    truncation_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class PostedCommentResult:
+    html_url: str
+    author_login: str
 
 
 class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -88,7 +126,7 @@ def _parse_pr_info(payload: object) -> PullRequestInfo:
     body = payload.get("body")
     state = payload.get("state", "open")
     draft = payload.get("draft", False)
-    if not isinstance(number, int) or not isinstance(html_url, str):
+    if isinstance(number, bool) or not isinstance(number, int) or not isinstance(html_url, str):
         raise GitHubAPIError("GitHub PR response missing required `number` or `html_url`.")
     return PullRequestInfo(
         number=number,
@@ -97,6 +135,81 @@ def _parse_pr_info(payload: object) -> PullRequestInfo:
         body=body if isinstance(body, str) else "",
         state=state if isinstance(state, str) else "open",
         draft=bool(draft),
+    )
+
+
+def _is_fork_pr_payload(head: dict[str, object], base: dict[str, object]) -> bool:
+    head_repo = head.get("repo")
+    base_repo = base.get("repo")
+    if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
+        return True
+    head_name = head_repo.get("full_name")
+    base_name = base_repo.get("full_name")
+    if not isinstance(head_name, str) or not isinstance(base_name, str):
+        return True
+    if head_name.strip().lower() != base_name.strip().lower():
+        return True
+    head_id = head_repo.get("id")
+    base_id = base_repo.get("id")
+    if (
+        not isinstance(head_id, bool)
+        and not isinstance(base_id, bool)
+        and isinstance(head_id, int)
+        and isinstance(base_id, int)
+        and head_id != base_id
+    ):
+        return True
+    return False
+
+
+def _parse_pr_detail(payload: object) -> PullRequestDetail:
+    if not isinstance(payload, dict):
+        raise GitHubAPIError("Unexpected GitHub PR response payload (expected JSON object).")
+    number = payload.get("number")
+    html_url = payload.get("html_url")
+    if isinstance(number, bool) or not isinstance(number, int) or not isinstance(html_url, str):
+        raise GitHubAPIError("GitHub PR response missing required `number` or `html_url`.")
+
+    head = payload.get("head")
+    base = payload.get("base")
+    if not isinstance(head, dict) or not isinstance(base, dict):
+        raise GitHubAPIError(f"GitHub PR #{number} response missing `head` or `base`.")
+
+    raw_head_sha = head.get("sha")
+    raw_base_sha = base.get("sha")
+    if not isinstance(raw_head_sha, str) or not isinstance(raw_base_sha, str):
+        raise GitHubAPIError(f"GitHub PR #{number} response missing `head.sha` or `base.sha`.")
+    try:
+        head_sha = normalize_commit_sha(raw_head_sha)
+        base_sha = normalize_commit_sha(raw_base_sha)
+    except ValueError as exc:
+        raise GitHubAPIError(f"GitHub PR #{number} returned invalid commit SHA: {exc}") from None
+
+    raw_head_ref = head.get("ref")
+    raw_base_ref = base.get("ref")
+    raw_title = payload.get("title")
+    raw_body = payload.get("body")
+    raw_state = payload.get("state")
+    raw_changed_files = payload.get("changed_files")
+    changed_files_count = (
+        raw_changed_files
+        if isinstance(raw_changed_files, int) and not isinstance(raw_changed_files, bool)
+        else None
+    )
+
+    return PullRequestDetail(
+        number=number,
+        html_url=html_url,
+        title=raw_title if isinstance(raw_title, str) else "",
+        body=raw_body if isinstance(raw_body, str) else "",
+        state=raw_state if isinstance(raw_state, str) else "open",
+        draft=bool(payload.get("draft", False)),
+        head_sha=head_sha,
+        base_sha=base_sha,
+        head_ref=raw_head_ref if isinstance(raw_head_ref, str) else "",
+        base_ref=raw_base_ref if isinstance(raw_base_ref, str) else "",
+        is_fork=_is_fork_pr_payload(head, base),
+        changed_files_count=changed_files_count,
     )
 
 
@@ -114,7 +227,7 @@ class GitHubAPIClient:
         self._timeout = timeout
         self._opener = opener or urllib.request.build_opener(_SafeGitHubRedirectHandler())
 
-    def _request_json(
+    def _request_json_with_headers(
         self,
         method: str,
         path: str,
@@ -122,7 +235,7 @@ class GitHubAPIClient:
         authorization: str,
         payload: dict[str, object] | None = None,
         secrets: Iterable[str] = (),
-    ) -> object:
+    ) -> tuple[object, str]:
         url = f"{self._base_url}{path}"
         body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {
@@ -146,6 +259,8 @@ class GitHubAPIClient:
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
                 text = _read_bounded_body(response)
+                resp_headers = response.headers
+                link_header = str(resp_headers.get("Link", "")) if resp_headers is not None else ""
         except GitHubAPIError:
             raise
         except urllib.error.HTTPError as exc:
@@ -172,21 +287,45 @@ class GitHubAPIClient:
             raise GitHubAPIError(
                 f"GitHub API {method.upper()} {path} timed out after {self._timeout:.0f}s."
             ) from None
+        except OSError as exc:
+            safe_reason = redact_secrets(str(exc), secret_list).strip()
+            raise GitHubAPIError(
+                f"GitHub API I/O error during {method.upper()} {path}: {safe_reason}"
+            ) from None
 
         try:
-            return json.loads(text)
+            return json.loads(text), link_header
         except json.JSONDecodeError as exc:
             safe_msg = redact_secrets(str(exc), secret_list)
             raise GitHubAPIError(
                 f"GitHub API returned invalid JSON for {method.upper()} {path}: {safe_msg}"
             ) from None
 
-    def create_installation_token(
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        authorization: str,
+        payload: dict[str, object] | None = None,
+        secrets: Iterable[str] = (),
+    ) -> object:
+        data, _ = self._request_json_with_headers(
+            method,
+            path,
+            authorization=authorization,
+            payload=payload,
+            secrets=secrets,
+        )
+        return data
+
+    def _request_installation_token(
         self,
         *,
         jwt_token: str,
         installation_id: str,
         repo_name: str,
+        permissions: dict[str, str],
         extra_secrets: Iterable[str] = (),
     ) -> str:
         encoded_id = urllib.parse.quote(installation_id, safe="")
@@ -196,10 +335,7 @@ class GitHubAPIClient:
             authorization=f"Bearer {jwt_token}",
             payload={
                 "repositories": [repo_name],
-                "permissions": {
-                    "contents": "write",
-                    "pull_requests": "write",
-                },
+                "permissions": dict(permissions),
             },
             secrets=[jwt_token, *extra_secrets],
         )
@@ -209,6 +345,42 @@ class GitHubAPIClient:
         if not isinstance(token, str) or not token.strip():
             raise GitHubAPIError("GitHub installation token response returned an invalid token.")
         return token
+
+    def create_installation_token(
+        self,
+        *,
+        jwt_token: str,
+        installation_id: str,
+        repo_name: str,
+        extra_secrets: Iterable[str] = (),
+    ) -> str:
+        return self._request_installation_token(
+            jwt_token=jwt_token,
+            installation_id=installation_id,
+            repo_name=repo_name,
+            permissions={
+                "contents": "write",
+                "pull_requests": "write",
+            },
+            extra_secrets=extra_secrets,
+        )
+
+    def create_scoped_installation_token(
+        self,
+        *,
+        jwt_token: str,
+        installation_id: str,
+        repo_name: str,
+        permissions: dict[str, str],
+        extra_secrets: Iterable[str] = (),
+    ) -> str:
+        return self._request_installation_token(
+            jwt_token=jwt_token,
+            installation_id=installation_id,
+            repo_name=repo_name,
+            permissions=permissions,
+            extra_secrets=extra_secrets,
+        )
 
     def find_open_pull_request(
         self,
@@ -298,3 +470,292 @@ class GitHubAPIClient:
             secrets=[token],
         )
         return _parse_pr_info(data)
+
+    def get_app_slug(
+        self,
+        *,
+        jwt_token: str,
+        extra_secrets: Iterable[str] = (),
+    ) -> str:
+        data = self._request_json(
+            "GET",
+            "/app",
+            authorization=f"Bearer {jwt_token}",
+            secrets=[jwt_token, *extra_secrets],
+        )
+        if not isinstance(data, dict):
+            raise GitHubAPIError("Unexpected GitHub /app response (expected JSON object).")
+        slug = data.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            raise GitHubAPIError("GitHub /app response missing valid `slug` field.")
+        return slug.strip()
+
+    def list_open_pull_requests(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        max_pages: int = 5,
+    ) -> list[PullRequestDetail]:
+        encoded_owner = urllib.parse.quote(owner, safe="")
+        encoded_repo = urllib.parse.quote(repo, safe="")
+        results: list[PullRequestDetail] = []
+
+        for page in range(1, max_pages + 1):
+            query = urllib.parse.urlencode(
+                {
+                    "state": "open",
+                    "sort": "updated",
+                    "direction": "asc",
+                    "per_page": str(PULLS_PER_PAGE),
+                    "page": str(page),
+                }
+            )
+            path = f"/repos/{encoded_owner}/{encoded_repo}/pulls?{query}"
+            data = self._request_json(
+                "GET",
+                path,
+                authorization=f"Bearer {token}",
+                secrets=[token],
+            )
+            if not isinstance(data, list):
+                raise GitHubAPIError("Unexpected GitHub PR list response (expected JSON array).")
+            for item in data:
+                results.append(_parse_pr_detail(item))
+            if len(data) < PULLS_PER_PAGE:
+                break
+        return results
+
+    def get_pull_request(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        pull_number: int,
+    ) -> PullRequestDetail:
+        path = (
+            f"/repos/{urllib.parse.quote(owner, safe='')}/"
+            f"{urllib.parse.quote(repo, safe='')}/pulls/{pull_number}"
+        )
+        data = self._request_json(
+            "GET",
+            path,
+            authorization=f"Bearer {token}",
+            secrets=[token],
+        )
+        return _parse_pr_detail(data)
+
+    def list_pr_comments(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        pull_number: int,
+        max_pages: int = 10,
+    ) -> list[ReviewCommentRecord]:
+        encoded_owner = urllib.parse.quote(owner, safe="")
+        encoded_repo = urllib.parse.quote(repo, safe="")
+        records: list[ReviewCommentRecord] = []
+
+        for page in range(1, max_pages + 1):
+            path = (
+                f"/repos/{encoded_owner}/{encoded_repo}/issues/{pull_number}/comments"
+                f"?per_page={COMMENTS_PER_PAGE}&page={page}"
+            )
+            data, link_header = self._request_json_with_headers(
+                "GET",
+                path,
+                authorization=f"Bearer {token}",
+                secrets=[token],
+            )
+            if not isinstance(data, list):
+                raise GitHubAPIError("Unexpected GitHub comments payload (expected JSON array).")
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                body = item.get("body")
+                user = item.get("user")
+                login = user.get("login", "") if isinstance(user, dict) else ""
+                if isinstance(body, str):
+                    records.append(
+                        ReviewCommentRecord(
+                            body=body,
+                            author_login=login if isinstance(login, str) else "",
+                        )
+                    )
+            has_next = bool(_LINK_NEXT_RE.search(link_header))
+            if len(data) < COMMENTS_PER_PAGE and not has_next:
+                break
+            if page == max_pages and (has_next or len(data) >= COMMENTS_PER_PAGE):
+                raise GitHubAPIError(
+                    f"PR comment count exceeded pagination limit "
+                    f"({max_pages * COMMENTS_PER_PAGE} comments); aborting to prevent "
+                    "duplicate review posting."
+                )
+        return records
+
+    def post_pr_comment(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        pull_number: int,
+        body: str,
+    ) -> PostedCommentResult:
+        encoded_owner = urllib.parse.quote(owner, safe="")
+        encoded_repo = urllib.parse.quote(repo, safe="")
+        path = f"/repos/{encoded_owner}/{encoded_repo}/issues/{pull_number}/comments"
+        data = self._request_json(
+            "POST",
+            path,
+            authorization=f"Bearer {token}",
+            payload={"body": body},
+            secrets=[token],
+        )
+        if not isinstance(data, dict):
+            raise GitHubAPIError(
+                "Unexpected GitHub comment creation payload (expected JSON object)."
+            )
+        html_url = data.get("html_url")
+        user = data.get("user")
+        login = user.get("login", "") if isinstance(user, dict) else ""
+        return PostedCommentResult(
+            html_url=html_url if isinstance(html_url, str) else "",
+            author_login=login if isinstance(login, str) else "",
+        )
+
+    def compare_commits_diff(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        base_sha: str,
+        head_sha: str,
+    ) -> CompareDiffResult:
+        encoded_owner = urllib.parse.quote(owner, safe="")
+        encoded_repo = urllib.parse.quote(repo, safe="")
+        encoded_base = urllib.parse.quote(base_sha, safe="")
+        encoded_head = urllib.parse.quote(head_sha, safe="")
+        path = f"/repos/{encoded_owner}/{encoded_repo}/compare/{encoded_base}...{encoded_head}"
+        try:
+            data = self._request_json(
+                "GET",
+                path,
+                authorization=f"Bearer {token}",
+                secrets=[token],
+            )
+        except GitHubAPIError as exc:
+            if exc.status_code == 406:
+                return CompareDiffResult(
+                    diff="",
+                    changed_files=(),
+                    truncated=True,
+                    truncation_reason="GitHub compare API diff limit exceeded (HTTP 406)",
+                )
+            raise
+
+        if not isinstance(data, dict):
+            raise GitHubAPIError("Unexpected GitHub compare response (expected JSON object).")
+        raw_files = data.get("files", [])
+        if not isinstance(raw_files, list):
+            raise GitHubAPIError("GitHub compare response `files` must be a JSON array.")
+
+        changed_files: list[str] = []
+        diff_sections: list[str] = []
+        omitted_patch = False
+
+        for entry in raw_files:
+            if not isinstance(entry, dict):
+                continue
+            filename = entry.get("filename")
+            if not isinstance(filename, str) or not filename.strip():
+                continue
+            clean_name = filename.strip()
+            changed_files.append(clean_name)
+            status = entry.get("status")
+            status_label = status if isinstance(status, str) else "modified"
+            additions = entry.get("additions")
+            deletions = entry.get("deletions")
+            add_count = (
+                additions if isinstance(additions, int) and not isinstance(additions, bool) else 0
+            )
+            del_count = (
+                deletions if isinstance(deletions, int) and not isinstance(deletions, bool) else 0
+            )
+            patch = entry.get("patch")
+            header = (
+                f"diff --git a/{clean_name} b/{clean_name} "
+                f"({status_label}, +{add_count}/-{del_count})"
+            )
+            if isinstance(patch, str):
+                diff_sections.append(f"{header}\n{patch}")
+            else:
+                omitted_patch = True
+                diff_sections.append(f"{header}\n... [patch omitted by GitHub API]")
+
+        hit_file_limit = len(raw_files) >= MAX_COMPARE_FILES_LIMIT
+        truncated = omitted_patch or hit_file_limit
+        reasons: list[str] = []
+        if hit_file_limit:
+            reasons.append(f"GitHub compare API returned >= {MAX_COMPARE_FILES_LIMIT} files")
+        if omitted_patch:
+            reasons.append("one or more files omitted `patch` (binary or oversized)")
+
+        return CompareDiffResult(
+            diff="\n\n".join(diff_sections),
+            changed_files=tuple(changed_files),
+            truncated=truncated,
+            truncation_reason="; ".join(reasons) if reasons else None,
+        )
+
+    def get_base_file_text(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        path: str,
+        ref: str,
+        max_bytes: int = 102_400,
+    ) -> str:
+        encoded_owner = urllib.parse.quote(owner, safe="")
+        encoded_repo = urllib.parse.quote(repo, safe="")
+        encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
+        encoded_ref = urllib.parse.quote(ref, safe="")
+        api_path = (
+            f"/repos/{encoded_owner}/{encoded_repo}/contents/{encoded_path}?ref={encoded_ref}"
+        )
+        try:
+            data = self._request_json(
+                "GET",
+                api_path,
+                authorization=f"Bearer {token}",
+                secrets=[token],
+            )
+        except GitHubAPIError as exc:
+            if exc.status_code == 404:
+                return ""
+            raise
+
+        if not isinstance(data, dict):
+            return ""
+        if data.get("type") != "file" or data.get("encoding") != "base64":
+            return ""
+        size = data.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > max_bytes:
+            return ""
+        raw_content = data.get("content")
+        if not isinstance(raw_content, str):
+            return ""
+        try:
+            decoded = base64.b64decode(raw_content.encode("ascii"), validate=False)
+        except ValueError, UnicodeEncodeError:
+            return ""
+        if len(decoded) > max_bytes:
+            return ""
+        return decoded.decode("utf-8", errors="replace")

@@ -1,12 +1,20 @@
 import logging
+import os
 import sys
 from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 
 from lapis_mata import __version__
-from lapis_mata.core import format_error, redact_secrets
+from lapis_mata.core import (
+    DEFAULT_PULL_REVIEWER_MODEL_LABEL,
+    REVIEW_FETCH_MAX_DIFF_CHARS,
+    format_error,
+    redact_secrets,
+)
+from lapis_mata.core import fetch_pending_review as fetch_pending_review_core
 from lapis_mata.core import inspect_workspace as inspect_workspace_core
+from lapis_mata.core import post_review_result as post_review_result_core
 from lapis_mata.core import submit_for_review as submit_for_review_core
 from lapis_mata.core import validate_decision_table as validate_decision_table_core
 from lapis_mata.core.decision_table_schema import (
@@ -17,7 +25,27 @@ from lapis_mata.core.decision_table_schema import (
 
 logger = logging.getLogger("lapis_mata.server")
 
-mcp = MCPServer("lapis-mata", version=__version__)
+ROLE_ENV_VAR: str = "LAPIS_MATA_ROLE"
+ServerRole = Literal["all", "dev", "reviewer"]
+_ALLOWED_ROLES: dict[str, ServerRole] = {
+    "all": "all",
+    "dev": "dev",
+    "reviewer": "reviewer",
+}
+
+
+def resolve_server_role(raw: str | None = None) -> ServerRole:
+    """Resolve and strictly validate the MCP server tool-exposure role."""
+    value = os.environ.get(ROLE_ENV_VAR, "") if raw is None else raw
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return "all"
+    resolved = _ALLOWED_ROLES.get(cleaned)
+    if resolved is None:
+        raise ValueError(
+            f"Invalid {ROLE_ENV_VAR} value {value!r}; expected one of 'all', 'dev', 'reviewer'."
+        )
+    return resolved
 
 
 def _is_stderr_handler(handler: logging.Handler) -> bool:
@@ -43,13 +71,11 @@ def ensure_stderr_logging() -> None:
         root_logger.setLevel(logging.INFO)
 
 
-@mcp.tool()
 def ping() -> str:
     """Return a healthcheck pong with the current server version."""
     return f"pong (lapis-mata {__version__})"
 
 
-@mcp.tool()
 def inspect_workspace(cwd: str) -> str:
     """Inspect a target Git workspace in read-only mode (branch, status, check interfaces)."""
     try:
@@ -63,7 +89,6 @@ def inspect_workspace(cwd: str) -> str:
         )
 
 
-@mcp.tool()
 def submit_for_review(
     cwd: str,
     paths: list[str],
@@ -95,7 +120,6 @@ def submit_for_review(
         )
 
 
-@mcp.tool()
 def validate_decision_table(
     table_json: str = "",
     table_path: str = "",
@@ -130,11 +154,90 @@ def validate_decision_table(
         )
 
 
+def fetch_pending_review(
+    repo: str = "",
+    pr_number: int = 0,
+    max_diff_chars: int = REVIEW_FETCH_MAX_DIFF_CHARS,
+) -> str:
+    """Fetch the next unreviewed PR payload (read-only API, nonce-isolated)."""
+    try:
+        return fetch_pending_review_core(
+            repo=repo,
+            pr_number=pr_number,
+            max_diff_chars=max_diff_chars,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in fetch_pending_review: %s",
+            redact_secrets(str(exc)),
+        )
+        return format_error(
+            "Unexpected failure while fetching pending PR review.",
+            "Inspect server stderr logs and GitHub App permissions, then retry.",
+            detail=str(exc),
+        )
+
+
+def post_review_result(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    review_json: str,
+    model_label: str = DEFAULT_PULL_REVIEWER_MODEL_LABEL,
+    diff_truncated: bool = False,
+) -> str:
+    """Validate structured JSON review and append round-numbered PR comment."""
+    # Keep string annotations strictly `str` (not `str | None`) per mcp v2 constraint.
+    try:
+        return post_review_result_core(
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            review_json=review_json,
+            model_label=model_label,
+            diff_truncated=diff_truncated,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in post_review_result: %s",
+            redact_secrets(str(exc)),
+        )
+        return format_error(
+            "Unexpected failure while posting PR review result.",
+            "Inspect server stderr logs and PR state, then retry.",
+            detail=str(exc),
+        )
+
+
+def create_server(role: ServerRole | None = None) -> MCPServer:
+    """Create an MCPServer instance registering only the tools allowed for `role`."""
+    effective_role = resolve_server_role() if role is None else resolve_server_role(role)
+    server = MCPServer("lapis-mata", version=__version__)
+    server.add_tool(ping)
+    if effective_role in {"all", "dev"}:
+        server.add_tool(inspect_workspace)
+        server.add_tool(submit_for_review)
+        server.add_tool(validate_decision_table)
+    if effective_role in {"all", "reviewer"}:
+        server.add_tool(fetch_pending_review)
+        server.add_tool(post_review_result)
+    return server
+
+
+mcp = create_server()
+
+
 def main() -> None:
     """Start the LapisMata MCP server over stdio."""
     ensure_stderr_logging()
-    logger.info("Starting lapis-mata MCP server v%s", __version__)
-    mcp.run()
+    try:
+        role = resolve_server_role()
+    except ValueError as exc:
+        logger.error("%s", redact_secrets(str(exc)))
+        raise SystemExit(2) from None
+    logger.info("Starting lapis-mata MCP server v%s (role=%s)", __version__, role)
+    server = create_server(role=role)
+    server.run()
 
 
 if __name__ == "__main__":

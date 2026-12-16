@@ -3,7 +3,7 @@
 ## 現在のフェーズとスコープ
 - 現在のフェーズ: **Phase 4（Rubedo — 万能触媒の完成 / 監督の自動化・量産）**。
 - スコープ内:
-  - **Track A（PR 上の敵対的レビュー自動化）**: GitHub Actions から呼び出す軽量 Python スクリプトと薄い `ReviewProvider` 境界（第 1 号: `GeminiReviewProvider` / `GEMINI_API_KEY`）、インジェクション耐性プロンプト、PR 監査ログ用のラウンド別レビューコメント（履歴を上書き消去せず追記し、隠しマーカー `<!-- lapis-mata-review: sha=... -->` で同一コミット SHA への重複投稿のみ防止）、および `workflow_call` 対応の Reusable Workflow（`.github/workflows/reusable-adversarial-review.yml`、最小権限・フォーク PR へのシークレット非露出・差分上限・API 障害／キー未設定時の安全な縮退〔AI レビューを Branch Protection の必須チェックへ誤結合しない〕）。
+  - **Track A（PR 上の敵対的レビュー自動化）**: PR 自体を永続キューとするプル型レビュー基盤（`fetch_pending_review` / `post_review_result` 高レベル MCP ツール、`LAPIS_MATA_ROLE` によるツールロール分離、GitHub REST API 完結・最小権限トークン、`GET /app` による Bot ログイン自動確定、投稿直前 TOCTOU 再検証）、およびオプションの GitHub Actions 実行境界（軽量 Python スクリプト＋薄い `ReviewProvider` 境界〔第 1 号: `GeminiReviewProvider` / `GEMINI_API_KEY`〕、`.github/workflows/reusable-adversarial-review.yml`）。いずれもインジェクション耐性プロンプト、PR 監査ログ用のラウンド別レビューコメント（履歴を上書き消去せず追記し、隠しマーカー `<!-- lapis-mata-review: sha=... -->` で同一コミット SHA への重複投稿のみ防止）、最小権限・フォーク PR 遮断／シークレット非露出・差分上限・安全な縮退〔AI レビューを Branch Protection の必須チェックへ誤結合しない〕を強制する。
   - **Track B（Core の Reusable Workflows 化＋薄い Template リポジトリ連携）**: 既存 CI・チート検知の Reusable Workflow 化と、別リポジトリの薄い Template からバージョン指定で外部参照できる配線。
   - **Track C（メトリクス計測境界）**: CI 通過率・レビュー指摘件数・リトライ回数・トークン／費用の計測境界（非公開ソースコード全文や認証情報を外部テレメトリへ送信せず、計測障害時は fail-open とする）。
   - **既存基盤の維持**: `inspect_workspace` / `submit_for_review` / `validate_decision_table` MCP ツール、Non-Goals 入り GitHub Issue Forms（`.github/ISSUE_TEMPLATE/`）、および `lapis-mata-dev` Skill（`.agents/skills/`）の不変条件を維持する。
