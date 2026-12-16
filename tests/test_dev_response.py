@@ -18,10 +18,11 @@ from lapis_mata.core import (
     MAX_OUTPUT_CHARS,
     ReviewCommentRecord,
     extract_reviewed_sha,
-    fetch_pr_review_feedback,
+    fetch_pr_timeline_entry,
     format_dev_response_comment,
     format_dev_response_marker,
     has_reviewed_sha,
+    list_pr_timeline,
     post_dev_response,
 )
 from lapis_mata.core.dev_response import (
@@ -520,7 +521,7 @@ def test_post_dev_response_cwd_zero_or_multiple_open_prs_fails_closed(
     assert len(handler.requests) == 2
 
 
-def test_post_dev_response_does_not_miscount_in_fetch_pr_review_feedback(
+def test_post_dev_response_integrates_cleanly_with_pr_timeline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -558,35 +559,58 @@ def test_post_dev_response_does_not_miscount_in_fetch_pr_review_feedback(
     posted_payload = json.loads((write_handler.requests[2][2] or b"{}").decode("utf-8"))
     posted_bodies.append(str(posted_payload["body"]))
 
+    comment_record = [
+        {
+            "body": posted_bodies[0],
+            "user": {"login": "lapis-mata-dev-agent[bot]"},
+            "author_association": "NONE",
+            "created_at": "2026-12-16T15:05:00Z",
+        }
+    ]
     read_client, _ = _make_client(
         {
-            ("GET", "/app"): [_jb({"slug": "lapis-mata-dev-agent"})],
-            ("POST", "/app/installations/554433/access_tokens"): [_jb({"token": read_token})],
-            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/21"): [_jb(_pr_json(number=21))],
-            (
-                "GET",
-                "/repos/CentralStream1341/lapis-mata/issues/21/comments?per_page=100&page=1",
-            ): [
-                _jb(
-                    [
-                        {
-                            "body": posted_bodies[0],
-                            "user": {"login": "lapis-mata-dev-agent[bot]"},
-                            "author_association": "NONE",
-                            "created_at": "2026-12-16T15:05:00Z",
-                        }
-                    ]
-                )
+            ("GET", "/app"): [
+                _jb({"slug": "lapis-mata-dev-agent"}),
+                _jb({"slug": "lapis-mata-dev-agent"}),
+            ],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _jb({"token": read_token}),
+                _jb({"token": read_token}),
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/21"): [
+                _jb(_pr_json(number=21)),
+                _jb(_pr_json(number=21)),
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/21/comments?per_page=100&page=1"): [
+                _jb(comment_record),
+                _jb(comment_record),
             ],
         }
     )
-    feedback = fetch_pr_review_feedback(
+    timeline = list_pr_timeline(
         repo="CentralStream1341/lapis-mata",
         pr_number=21,
         credentials_dir=cred_dir,
         api_client=read_client,
     )
-    assert feedback.startswith("Status: NO_REVIEWS")
-    assert "Review rounds: 0 (showing 0)" in feedback
-    assert "Trusted human comments: 0 (showing 0, included=true)" in feedback
-    assert "Filtered untrusted comments: 0" in feedback
+    assert timeline.startswith("Status: OK\n")
+    assert (
+        "Timeline entries: 2 (PR body #0 + 1 trusted comments; filtered untrusted: 0)" in timeline
+    )
+    assert "Since last review: none yet (1 total: 1 dev_response)" in timeline
+    assert "Since last dev_response: 0 new (last at #1)" in timeline
+    assert "#1 [dev_response]" in timeline
+    assert "#1 [review]" not in timeline
+    assert read_token not in timeline
+
+    entry = fetch_pr_timeline_entry(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=21,
+        index=-1,
+        credentials_dir=cred_dir,
+        api_client=read_client,
+    )
+    assert entry.startswith("Status: OK\n")
+    assert "Entry: #1 (dev_response / 開発者レスポンス, total trusted comments=1)" in entry
+    assert "修正意図を PR 監査ログへ記録します。" in entry
+    assert read_token not in entry

@@ -17,3 +17,23 @@
 # path = "tests/test_example.py"
 # test_name = "test_obsolete_behavior"
 # reason = "Human-approved test refactor rationale"
+
+[[test_changes]]
+path = "tests/test_review_feedback.py"
+deleted_file = true
+reason = "Human-approved retirement of redundant fetch_pr_review_feedback tool in PR A-3.10; unique pr_common/filtering/deleted-fork coverage migrated to tests/test_pr_timeline.py."
+
+[[test_changes]]
+path = "tests/test_server.py"
+test_name = "test_fetch_pr_review_feedback_wrapper_redacts_unexpected_exceptions"
+reason = "Human-approved retirement of fetch_pr_review_feedback MCP tool wrapper in PR A-3.10 (superseded by list_pr_timeline / fetch_pr_timeline_entry)."
+
+[[test_changes]]
+path = "tests/test_server.py"
+test_name = "test_mcp_cli_stdio_feedback_tool_role_enforcement"
+reason = "Human-approved retirement of fetch_pr_review_feedback MCP tool in PR A-3.10 (superseded by list_pr_timeline / fetch_pr_timeline_entry stdio tests)."
+
+[[test_changes]]
+path = "tests/test_dev_response.py"
+test_name = "test_post_dev_response_does_not_miscount_in_fetch_pr_review_feedback"
+reason = "Human-approved migration in PR A-3.10: renamed to test_post_dev_response_integrates_cleanly_with_pr_timeline verifying list_pr_timeline and fetch_pr_timeline_entry integration."
