@@ -278,23 +278,25 @@ def test_reusable_adversarial_review_workflow_enforces_security_boundaries() -> 
 
 
 def test_caller_adversarial_review_workflow_is_safe_and_decoupled_from_ci() -> None:
-    assert CALLER_WORKFLOW.is_file()
-    content = CALLER_WORKFLOW.read_text(encoding="utf-8")
-    assert "\t" not in content
+    # PR A-2 retired the automatic pull_request caller on `lapis-mata` in favor of the
+    # pull-based MCP review queue, while preserving `reusable-adversarial-review.yml` as opt-in.
+    assert not CALLER_WORKFLOW.exists()
+    assert REUSABLE_WORKFLOW.is_file()
 
-    assert "pull_request:" in content
-    assert "pull_request_target" not in content
-    for event_type in ("opened", "synchronize", "reopened", "ready_for_review"):
-        assert f"- {event_type}" in content
-
-    assert "contents: read" in content
-    assert "pull-requests: write" in content
-    assert "cancel-in-progress: true" in content
-    assert "uses: ./.github/workflows/reusable-adversarial-review.yml" in content
-    assert "core_ref: ${{ github.event.pull_request.base.sha }}" in content
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in content
-    assert "!github.event.pull_request.draft" in content
-    assert "GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}" in content
+    workflows_dir = REPO_ROOT / ".github" / "workflows"
+    for wf_path in sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml")):
+        text = wf_path.read_text(encoding="utf-8")
+        assert "pull_request_target" not in text
+        if wf_path == REUSABLE_WORKFLOW:
+            assert "workflow_call:" in text
+            assert re.search(r"(?m)^\s*pull_request\s*:", text) is None
+            on_match = re.search(r"(?ms)^on\s*:.*?(?=^\S|\Z)", text)
+            assert on_match is not None
+            assert re.search(r"\bpull_request\b", on_match.group(0)) is None
+        else:
+            assert "reusable-adversarial-review.yml" not in text
+            assert "run_adversarial_review.py" not in text
+            assert "GEMINI_API_KEY" not in text
 
 
 # ---------------------------------------------------------------------------

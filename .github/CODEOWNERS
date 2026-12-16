@@ -19,3 +19,4 @@
 /tests/test_review_core.py                @CentralStream1341
 /tests/test_review_workflow.py            @CentralStream1341
 /tests/test_review_queue.py               @CentralStream1341
+/tests/test_reviewer_skill.py             @CentralStream1341
