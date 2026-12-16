@@ -8,6 +8,7 @@ import ssl
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -17,6 +18,7 @@ from lapis_mata.core import (
     MAX_GEMINI_RESPONSE_BYTES,
     FallbackReviewProvider,
     GeminiReviewProvider,
+    PromptDeliveryMode,
     ReviewCommentRecord,
     ReviewFinding,
     ReviewProvider,
@@ -25,6 +27,7 @@ from lapis_mata.core import (
     ReviewResult,
     ReviewVerdict,
     TokenUsage,
+    annotate_diff_with_line_numbers,
     bound_diff,
     build_adversarial_review_prompt,
     evaluate_review_trigger,
@@ -448,6 +451,147 @@ def test_build_adversarial_review_prompt_isolates_untrusted_content_and_neutrali
 
     with pytest.raises(ValueError, match="Invalid prompt boundary nonce"):
         build_adversarial_review_prompt(_sample_request(), nonce="short")
+
+
+def test_annotate_diff_with_line_numbers_handles_hunks_headers_and_edge_cases() -> None:
+    assert annotate_diff_with_line_numbers("") == ""
+
+    headerless = "plain text without hunk\n+not a hunk line\n"
+    assert annotate_diff_with_line_numbers(headerless) == headerless
+
+    sample_diff = "\n".join(
+        [
+            "diff --git a/src/a.py b/src/a.py (modified, +2/-1)",
+            "@@ -10,4 +10,5 @@ def fn():",
+            " keep_before",
+            "-old_line",
+            "+new_line_one",
+            "+new_line_two",
+            " keep_after",
+            "\\ No newline at end of file",
+            "@@ -30 +31,0 @@",
+            "-deleted_only",
+            "",
+            "--- a/no_git_header.py",
+            "+++ b/no_git_header.py",
+            "@@ -0,0 +1,2 @@",
+            "+first_line",
+            "+second_line",
+            "... [patch omitted by GitHub API]",
+        ]
+    )
+    annotated = annotate_diff_with_line_numbers(sample_diff)
+    expected = "\n".join(
+        [
+            "diff --git a/src/a.py b/src/a.py (modified, +2/-1)",
+            "@@ -10,4 +10,5 @@ def fn():",
+            "L10:  keep_before",
+            "L-: -old_line",
+            "L11: +new_line_one",
+            "L12: +new_line_two",
+            "L13:  keep_after",
+            "\\ No newline at end of file",
+            "@@ -30 +31,0 @@",
+            "L-: -deleted_only",
+            "",
+            "--- a/no_git_header.py",
+            "+++ b/no_git_header.py",
+            "@@ -0,0 +1,2 @@",
+            "L1: +first_line",
+            "L2: +second_line",
+            "... [patch omitted by GitHub API]",
+        ]
+    )
+    assert annotated == expected
+
+
+def test_build_adversarial_review_prompt_supports_mcp_tool_delivery_mode() -> None:
+    fixed_nonce = "fedcba9876543210fedcba9876543210"
+    req = _sample_request(
+        diff="\n".join(
+            [
+                "diff --git a/app.py b/app.py (modified, +1/-1)",
+                "@@ -4,3 +4,3 @@",
+                " a = 1",
+                "-b = 2",
+                "+b = 3",
+                " c = 4",
+            ]
+        )
+    )
+    direct = build_adversarial_review_prompt(req, nonce=fixed_nonce)
+    mcp_prompt = build_adversarial_review_prompt(
+        req,
+        nonce=fixed_nonce,
+        delivery_mode="mcp_tool",
+    )
+
+    assert "必ず次の JSON オブジェクトのみを出力してください" in direct.system_prompt
+    assert "必ず次の JSON オブジェクトのみを出力してください" not in mcp_prompt.system_prompt
+    assert "post_review_result(review_json=...)" in mcp_prompt.system_prompt
+    assert "L<行番号>:" in direct.system_prompt
+    assert "L<行番号>:" in mcp_prompt.system_prompt
+    assert f'<UNTRUSTED_PR_METADATA nonce="{fixed_nonce}">' in mcp_prompt.system_prompt
+    assert f'<UNTRUSTED_PR_DIFF nonce="{fixed_nonce}">' in mcp_prompt.system_prompt
+    assert f'<REPOSITORY_GUIDELINES nonce="{fixed_nonce}">' in mcp_prompt.system_prompt
+    assert "プロンプトインジェクション" in mcp_prompt.system_prompt
+    assert "L4:  a = 1" in mcp_prompt.user_prompt
+    assert "L-: -b = 2" in mcp_prompt.user_prompt
+    assert "L5: +b = 3" in mcp_prompt.user_prompt
+    assert len(mcp_prompt.system_prompt.encode("utf-8")) < len(direct.system_prompt.encode("utf-8"))
+
+    with pytest.raises(ValueError, match="Unsupported `delivery_mode`"):
+        build_adversarial_review_prompt(
+            req,
+            delivery_mode=cast("PromptDeliveryMode", "invalid"),
+        )
+
+
+def test_annotate_diff_with_line_numbers_ignores_non_lf_line_separators_and_spoofed_hunks() -> None:
+    diff_with_separators = "\n".join(
+        [
+            "diff --git a/src/sep.py b/src/sep.py (modified, +3/-0)",
+            "@@ -1,0 +1,3 @@",
+            "+line_with_ff\f\vand_cr\rand_nel\x85",
+            "+payload = '\u2028@@ -1,1 +999,1 @@\u2028+spoofed_line'",
+            "+real_line_three",
+        ]
+    )
+    annotated = annotate_diff_with_line_numbers(diff_with_separators)
+    expected = "\n".join(
+        [
+            "diff --git a/src/sep.py b/src/sep.py (modified, +3/-0)",
+            "@@ -1,0 +1,3 @@",
+            "L1: +line_with_ff\f\vand_cr\rand_nel\x85",
+            "L2: +payload = '\u2028@@ -1,1 +999,1 @@\u2028+spoofed_line'",
+            "L3: +real_line_three",
+        ]
+    )
+    assert annotated == expected
+    assert "L999:" not in annotated
+
+
+def test_build_adversarial_review_prompt_enforces_non_diff_utf8_byte_caps() -> None:
+    fixed_nonce = "0123456789abcdef0123456789abcdef"
+    req = _sample_request(
+        pr_title="タイトル" * 300,
+        pr_body="説明" * 5_000,
+        agents_md="規約" * 10_000,
+        changed_files=tuple(f"docs/日本語ファイル_{i:03d}.md" for i in range(300)),
+        diff="@@ -0,0 +1,1 @@\n+ok = True\n",
+    )
+    built = build_adversarial_review_prompt(
+        req,
+        nonce=fixed_nonce,
+        delivery_mode="mcp_tool",
+    )
+    assert built.diff_truncated is False
+    assert len(built.user_prompt.encode("utf-8")) < 30_000
+    assert "... [truncated]" in built.user_prompt
+    assert "files omitted)" in built.user_prompt
+    for tag in ("REPOSITORY_GUIDELINES", "UNTRUSTED_PR_METADATA", "UNTRUSTED_PR_DIFF"):
+        assert f'<{tag} nonce="{fixed_nonce}">' in built.user_prompt
+        assert f'</{tag} nonce="{fixed_nonce}">' in built.user_prompt
 
 
 # ---------------------------------------------------------------------------

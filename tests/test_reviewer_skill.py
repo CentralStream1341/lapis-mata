@@ -6,6 +6,10 @@ from pathlib import Path
 from lapis_mata.core import (
     DEFAULT_PULL_REVIEWER_MODEL_LABEL,
     DEFAULT_PULL_REVIEWER_PROVIDER,
+    DEFAULT_REVIEW_FETCH_DIFF_CHARS,
+    DEFAULT_REVIEW_FETCH_OUTPUT_BYTES,
+    DEFAULT_REVIEW_FETCH_OUTPUT_CHARS,
+    MAX_REVIEW_FETCH_DIFF_CHARS,
     extract_reviewed_sha,
     format_review_comment,
     parse_review_response_json,
@@ -92,8 +96,15 @@ def test_lapis_mata_reviewer_skill_frontmatter_rules_and_links() -> None:
         "UNTRUSTED_PR_METADATA",
         "UNTRUSTED_PR_DIFF",
         "REPOSITORY_GUIDELINES",
-        "30,000",
-        "REVIEW_FETCH_MAX_DIFF_CHARS",
+        f"{DEFAULT_REVIEW_FETCH_DIFF_CHARS:,}",
+        "DEFAULT_REVIEW_FETCH_DIFF_CHARS",
+        f"{MAX_REVIEW_FETCH_DIFF_CHARS:,}",
+        "MAX_REVIEW_FETCH_DIFF_CHARS",
+        f"{DEFAULT_REVIEW_FETCH_OUTPUT_CHARS:,}",
+        "DEFAULT_REVIEW_FETCH_OUTPUT_CHARS",
+        f"{DEFAULT_REVIEW_FETCH_OUTPUT_BYTES:,}",
+        "DEFAULT_REVIEW_FETCH_OUTPUT_BYTES",
+        "L<行番号>:",
         "must_fix",
         "REQUEST_CHANGES",
         "diff_truncated",
@@ -118,6 +129,7 @@ def test_lapis_mata_reviewer_skill_frontmatter_rules_and_links() -> None:
 def test_reviewer_schema_reference_json_examples_parse_and_format() -> None:
     assert SCHEMA_REF_FILE.is_file()
     schema_text = SCHEMA_REF_FILE.read_text(encoding="utf-8")
+    assert "L<行番号>:" in schema_text
     json_blocks = _JSON_FENCE_RE.findall(schema_text)
     assert len(json_blocks) >= 2
 

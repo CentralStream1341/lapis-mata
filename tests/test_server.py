@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import io
 import json
 import logging
@@ -16,7 +17,7 @@ from mcp.types import TextContent
 
 from lapis_mata import __version__
 from lapis_mata import server as server_module
-from lapis_mata.core import MAX_OUTPUT_CHARS
+from lapis_mata.core import DEFAULT_REVIEW_FETCH_DIFF_CHARS, MAX_OUTPUT_CHARS
 from lapis_mata.server import (
     ROLE_ENV_VAR,
     create_server,
@@ -1031,3 +1032,8 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
     call_resp = dev_by_id[2]
     res_field = call_resp.get("result")
     assert "error" in call_resp or (isinstance(res_field, dict) and bool(res_field.get("isError")))
+
+
+def test_fetch_pending_review_wrapper_uses_default_diff_budget() -> None:
+    sig = inspect.signature(fetch_pending_review)
+    assert sig.parameters["max_diff_chars"].default == DEFAULT_REVIEW_FETCH_DIFF_CHARS

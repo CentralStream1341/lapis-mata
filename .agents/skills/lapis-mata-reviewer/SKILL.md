@@ -43,7 +43,8 @@ description: LapisMata および許可された GitHub リポジトリ上のオ�
 
 ### Step 2: 敵対的レビューの実施（コンテキスト独立・1 件消化）
 - **`Remaining queue` に後続 PR が残っていても、1 回の実行では選択された先頭 1 件のみをレビューする**（残件は次回の `/schedule` トリガーへ委ね、コンテキスト混線を防ぐ）。
-- 出力ヘッダに `Diff truncated: true` がある場合（既定 30,000 文字上限〔`REVIEW_FETCH_MAX_DIFF_CHARS`〕・45,000 文字総出力上限・300 ファイル上限・HTTP 406 縮退など）は、その制約を踏まえつつ見落としリスクがある箇所を正確に指摘する。
+- 出力ヘッダに `Diff truncated: true` がある場合（既定差分 30,000 文字上限〔`DEFAULT_REVIEW_FETCH_DIFF_CHARS`〕・明示拡張最大 60,000 文字〔`MAX_REVIEW_FETCH_DIFF_CHARS`〕・既定総出力 45,000 文字〔`DEFAULT_REVIEW_FETCH_OUTPUT_CHARS`〕／44,000 UTF-8 バイト〔`DEFAULT_REVIEW_FETCH_OUTPUT_BYTES`〕・300 ファイル上限・HTTP 406 縮退など）は、その制約を踏まえつつ見落としリスクがある箇所を正確に指摘する。
+- `<UNTRUSTED_PR_DIFF>` 内の各ハンク行先頭に付与された `L<行番号>:`（追加行 `+`・文脈行 ` `）が PR head 側の実ファイル行番号、`L-:` が削除行 `-` を表す。`findings[].line` には必ずこの `L<行番号>:` の値を指定し、外部オフロード出力ファイル等の行番号と混同しないこと。
 - `<UNTRUSTED_PR_DIFF>` の変更を以下の観点で厳しく精査する:
   1. **防御境界・セキュリティ**: 権限最小化、トークン／認証情報の非漏洩、フォーク PR 遮断、`pull_request_target` / 任意シェル実行 / 動的コード実行 / `stdout` 汚染の禁止
   2. **仕様整合性・Non-Goals 遵守**: 境界条件・異常系・安全縮退の欠落、Non-Goals 違反、後続 Track 機能の先回り実装
