@@ -283,7 +283,10 @@ def post_dev_response(
             return format_error(
                 f"Refused to post dev response on PR #{pr.number} in `{target.repo_slug}`: "
                 f"stale_head_sha (current={pr.head_sha}, expected={expected_sha}).",
-                "Re-check the latest PR state (`fetch_pr_review_feedback`) before posting.",
+                (
+                    "Re-check the latest PR state (`list_pr_timeline` / "
+                    "`fetch_pr_timeline_entry`) before posting."
+                ),
                 secrets=minted_tokens,
             )
 

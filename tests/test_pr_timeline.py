@@ -755,6 +755,153 @@ def test_timeline_spoofed_closing_tags_and_missing_head_branch_guard(
     assert no_call_handler.requests == []
 
 
+def test_pr_timeline_workspace_guards_and_multiple_open_prs_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # 1. Input validation
+    for bad_res in (
+        list_pr_timeline(),
+        list_pr_timeline(repo="invalid-slug", pr_number=1),
+        list_pr_timeline(repo="o/r", pr_number=True),
+        list_pr_timeline(repo="o/r", pr_number=-1),
+    ):
+        assert len(bad_res) <= MAX_OUTPUT_CHARS
+        assert bad_res.startswith("ERROR:")
+        assert "Next step:" in bad_res
+
+    # 2. Protected branch & detached HEAD fail closed when pr_number=0
+    repo_dir = tmp_path / "protected-repo"
+    _init_git_repo(repo_dir, branch="develop")
+    protected_err = list_pr_timeline(cwd=str(repo_dir))
+    assert protected_err.startswith("ERROR:")
+    assert "protected or invalid branch" in protected_err
+    assert "Next step:" in protected_err
+
+    subprocess.run(
+        ["git", "checkout", "--detach", "HEAD"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    detached_err = list_pr_timeline(cwd=str(repo_dir))
+    assert detached_err.startswith("ERROR:")
+    assert "detached or unborn HEAD" in detached_err
+    assert "Next step:" in detached_err
+
+    # 3. Credentials inside cwd repository must be rejected
+    feature_repo = tmp_path / "feature-repo"
+    _init_git_repo(feature_repo, branch="feat/test-branch")
+    inside_creds = _write_creds(feature_repo / ".local-creds")
+    cred_err = list_pr_timeline(cwd=str(feature_repo), credentials_dir=inside_creds)
+    assert cred_err.startswith("ERROR:")
+    assert "must NOT be stored inside" in cred_err
+    assert "Next step:" in cred_err
+
+    # 4. Multiple open PRs for the same branch fail closed
+    cred_dir = _write_creds(tmp_path / "creds")
+    multi_pr_repo = tmp_path / "multi-pr-repo"
+    _init_git_repo(multi_pr_repo)
+    read_token = "ghs_timeline_multi_pr_005"
+    client, _ = _make_client(
+        {
+            ("GET", "/app"): [_jb({"slug": "lapis-mata-dev-agent"})],
+            ("POST", "/app/installations/554433/access_tokens"): [_jb({"token": read_token})],
+            (
+                "GET",
+                "/repos/CentralStream1341/lapis-mata/pulls"
+                "?head=CentralStream1341%3Afeat%2Frubedo-reviewer-discussion"
+                "&state=open&per_page=10",
+            ): [_jb([_pr_json(number=20), _pr_json(number=21)])],
+        }
+    )
+
+    multi_err = list_pr_timeline(
+        cwd=str(multi_pr_repo),
+        credentials_dir=cred_dir,
+        api_client=client,
+    )
+    assert multi_err.startswith("ERROR:")
+    assert "#20, #21" in multi_err
+    assert "Next step:" in multi_err
+    assert read_token not in multi_err
+
+
+def test_pr_timeline_deleted_fork_and_empty_author_comments_filtered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cred_dir = _write_creds(tmp_path / "creds")
+    read_token = "ghs_timeline_deleted_fork_and_ghost_006"
+    comments = [
+        {
+            "body": "Ghost account comment should be filtered",
+            "user": {"login": ""},
+            "author_association": "OWNER",
+            "created_at": "2026-12-16T01:00:00Z",
+        },
+        {
+            "body": "Missing user comment should be filtered",
+            "author_association": "COLLABORATOR",
+            "created_at": "2026-12-16T01:05:00Z",
+        },
+        {
+            "body": "Valid maintainer request",
+            "user": {"login": "CentralStream1341"},
+            "author_association": "OWNER",
+            "created_at": "2026-12-16T01:10:00Z",
+        },
+    ]
+    client, handler = _make_client(
+        {
+            ("GET", "/app"): [
+                _jb({"slug": "lapis-mata-dev-agent"}),
+                _jb({"slug": "lapis-mata-dev-agent"}),
+            ],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _jb({"token": read_token}),
+                _jb({"token": read_token}),
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/21"): [
+                _jb(_pr_json(number=21, head_repo_full_name=None, head_repo_id=0)),
+                _jb(_pr_json(number=21)),
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/21/comments?per_page=100&page=1"): [
+                _jb(comments)
+            ],
+        }
+    )
+
+    fork_err = list_pr_timeline(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=21,
+        credentials_dir=cred_dir,
+        api_client=client,
+    )
+    assert fork_err.startswith("ERROR:")
+    assert "fork PRs are excluded" in fork_err
+    assert "Next step:" in fork_err
+    assert read_token not in fork_err
+    assert len(handler.requests) == 3
+    assert not any("/comments" in path for _, path, _ in handler.requests)
+
+    output = list_pr_timeline(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=21,
+        credentials_dir=cred_dir,
+        api_client=client,
+    )
+    assert output.startswith("Status: OK")
+    assert "Timeline entries: 2 (PR body #0 + 1 trusted comments; filtered untrusted: 2)" in output
+    assert "Ghost account comment" not in output
+    assert "Missing user comment" not in output
+    assert "Valid maintainer request" in output
+    assert read_token not in output
+
+
 def test_codeowners_protects_pr_timeline_test() -> None:
     codeowners = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
     protected = {

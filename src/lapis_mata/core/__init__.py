@@ -52,12 +52,6 @@ from lapis_mata.core.redaction import (
     redact_secrets,
     truncate_output,
 )
-from lapis_mata.core.review_feedback import (
-    MAX_REVIEW_FEEDBACK_BYTES,
-    MAX_REVIEW_FEEDBACK_CHARS,
-    REVIEW_FEEDBACK_PERMISSIONS,
-    fetch_pr_review_feedback,
-)
 from lapis_mata.core.review_policy import (
     DEFAULT_MAX_DIFF_CHARS,
     HARD_MAX_DIFF_CHARS,
@@ -200,8 +194,6 @@ __all__ = [
     "MAX_PR_COMMENT_CHARS",
     "MAX_PR_TITLE_BYTES",
     "MAX_PR_TITLE_CHARS",
-    "MAX_REVIEW_FEEDBACK_BYTES",
-    "MAX_REVIEW_FEEDBACK_CHARS",
     "MAX_REVIEW_FETCH_DIFF_CHARS",
     "MAX_REVIEW_FETCH_OUTPUT_BYTES",
     "MAX_REVIEW_FINDINGS_COUNT",
@@ -220,7 +212,6 @@ __all__ = [
     "QueueEligibilityDecision",
     "QueueEligibilityReason",
     "REDACTED_PLACEHOLDER",
-    "REVIEW_FEEDBACK_PERMISSIONS",
     "REVIEW_READ_PERMISSIONS",
     "REVIEW_WRITE_PERMISSIONS",
     "ReviewAction",
@@ -253,7 +244,6 @@ __all__ = [
     "extract_reviewed_sha",
     "extract_reviewed_shas",
     "fetch_pending_review",
-    "fetch_pr_review_feedback",
     "fetch_pr_timeline_entry",
     "format_degraded_review_notice",
     "format_dev_response_comment",
