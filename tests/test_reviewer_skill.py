@@ -111,6 +111,12 @@ def test_lapis_mata_reviewer_skill_frontmatter_rules_and_links() -> None:
         "stale_head_sha",
         "Remaining queue",
         "/schedule",
+        "file_paths",
+        "diff_offset",
+        "PENDING_PAGE",
+        "ruff",
+        "mypy",
+        "cheat_guard",
     ):
         assert required_token in body, f"Reviewer SKILL.md missing required token: {required_token}"
 

@@ -20,6 +20,7 @@ from lapis_mata.core import (
     DEFAULT_REVIEW_FETCH_OUTPUT_BYTES,
     DEFAULT_REVIEW_FETCH_OUTPUT_CHARS,
     MAX_OUTPUT_CHARS,
+    MAX_PAGING_FILE_PATHS,
     MAX_REVIEW_FETCH_DIFF_CHARS,
     MAX_REVIEW_FETCH_OUTPUT_BYTES,
     REVIEW_READ_PERMISSIONS,
@@ -37,8 +38,11 @@ from lapis_mata.core import (
 from lapis_mata.core.github_api import (
     COMMENTS_PER_PAGE,
     MAX_COMPARE_FILES_LIMIT,
+    CompareDiffResult,
+    CompareFileDiff,
     GitHubAPIClient,
     GitHubAPIError,
+    PullRequestDetail,
     _SafeGitHubRedirectHandler,
 )
 from lapis_mata.core.github_auth import (
@@ -47,7 +51,11 @@ from lapis_mata.core.github_auth import (
     mint_installation_token,
     resolve_app_bot_login,
 )
-from lapis_mata.core.review_queue import _format_bounded_pending_output
+from lapis_mata.core.review_queue import (
+    MAX_PAGING_FILE_PATHS_TOTAL_BYTES,
+    _fetch_pending_review_page,
+    _format_bounded_pending_output,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 QUEUE_SPEC_REL_PATH = "specs/review_queue_policy.json"
@@ -1734,3 +1742,495 @@ def test_fetch_pending_review_preserves_balanced_tags_with_huge_non_diff_and_ske
     skewed_close = f'</UNTRUSTED_PR_DIFF nonce="{skewed_nonce.group(1)}">'
     assert skewed_close in skewed_out
     assert skewed_out.index(skewed_close) < skewed_out.index("\nNext step:")
+
+
+def test_fetch_pending_review_file_breakdown_and_head_pinned_paging(tmp_path: Path) -> None:
+    cred_dir = _write_review_credentials(
+        tmp_path / "creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    read_token = "ghs_pagingTestToken1234567890"
+    b64_agents = base64.b64encode(b"# Base AGENTS\n").decode("ascii")
+
+    src_patch = "@@ -1,2 +1,5 @@\n def ok() -> int:\n-    return 0\n+    return 1\n"
+    mid_patch = "@@ -0,0 +1,220 @@\n" + "".join(
+        f"+line_{i:03d} = " + ("y" * 24) + "\n" for i in range(220)
+    )
+    tail_test_patch = (
+        "@@ -10,4 +10,5 @@\n"
+        " def test_keep() -> None:\n"
+        "-    assert old_val == 1\n"
+        "+    assert new_val == 2\n"
+        "+    assert True\n"
+    )
+    compare_files = [
+        {
+            "filename": "assets/logo.png",
+            "status": "added",
+            "additions": 0,
+            "deletions": 0,
+        },
+        {
+            "filename": "src/a_small.py",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1,
+            "patch": src_patch,
+        },
+        {
+            "filename": "src/m_medium.py",
+            "status": "added",
+            "additions": 220,
+            "deletions": 0,
+            "patch": mid_patch,
+        },
+        {
+            "filename": "tests/z_tail_test.py",
+            "status": "modified",
+            "additions": 2,
+            "deletions": 1,
+            "patch": tail_test_patch,
+        },
+    ]
+    compare_path = (
+        f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}"
+    )
+
+    # 1. Initial fetch with tight max_diff_chars shows per-file status breakdown & paging hint.
+    page1_client, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            ("GET", compare_path): [_json_bytes({"files": compare_files})],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(b"# Base AGENTS\n"),
+                        "content": b64_agents,
+                    }
+                )
+            ],
+        }
+    )
+    page1 = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        max_diff_chars=1_200,
+        credentials_dir=cred_dir,
+        api_client=page1_client,
+    )
+    assert page1.startswith("Status: PENDING\n")
+    assert "Diff truncated: true\n" in page1
+    assert re.search(
+        r"(?m)^- assets/logo\.png \(added, \+0/-0, \d+ chars, patch_omitted\)$",
+        page1,
+    )
+    assert re.search(
+        r"(?m)^- src/a_small\.py \(modified, \+1/-1, \d+ chars, included\)$",
+        page1,
+    )
+    assert re.search(
+        r"(?m)^- src/m_medium\.py \(added, \+220/-0, \d+ chars, partial\)$",
+        page1,
+    )
+    assert re.search(
+        r"(?m)^- tests/z_tail_test\.py \(modified, \+2/-1, \d+ chars, omitted\)$",
+        page1,
+    )
+    assert "file_paths=[...]" in page1
+
+    # 2. Paging continuation by file_paths fetches omitted test file without re-fetching AGENTS.md.
+    page2_client, page2_handler = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            ("GET", compare_path): [_json_bytes({"files": compare_files})],
+        }
+    )
+    cont_out = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["tests/z_tail_test.py", "does/not/exist.py"],
+        credentials_dir=cred_dir,
+        api_client=page2_client,
+    )
+    assert cont_out.startswith("Status: PENDING_PAGE\n")
+    assert f"Head SHA: {SAMPLE_HEAD_SHA}\n" in cont_out
+    assert "Selected files (1): tests/z_tail_test.py\n" in cont_out
+    assert "Missing file_paths: does/not/exist.py\n" in cont_out
+    assert "Page truncated: false\n" in cont_out
+    assert "L10:  def test_keep() -> None:" in cont_out
+    assert "L-: -    assert old_val == 1" in cont_out
+    assert "L11: +    assert new_val == 2" in cont_out
+    assert "L12: +    assert True" in cont_out
+    assert not any("/contents/AGENTS.md" in path for _, path, _ in page2_handler.requests)
+    assert "relevant files" not in cont_out
+    assert "diff_truncated=true" in cont_out
+    assert "diff_truncated=false" not in cont_out
+    cont_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', cont_out)
+    assert cont_nonce is not None
+    assert f'</UNTRUSTED_PR_DIFF nonce="{cont_nonce.group(1)}">' in cont_out
+
+    # 3. Single large file diff_offset paging splits cleanly at line boundaries across 2 pages.
+    big_file_patch = "@@ -0,0 +1,400 @@\n" + "".join(
+        f"+# 日本語テスト行_{i:03d}_" + ("あ" * 24) + "\n" for i in range(400)
+    )
+    big_compare = {
+        "files": [
+            {
+                "filename": "src/big_jp.py",
+                "status": "added",
+                "additions": 400,
+                "deletions": 0,
+                "patch": big_file_patch,
+            }
+        ]
+    }
+    big_routes: dict[tuple[str, str], list[RouteResponse]] = {
+        ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+        ("POST", "/app/installations/554433/access_tokens"): [_json_bytes({"token": read_token})],
+        ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+            _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+        ],
+        ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+            _json_bytes([])
+        ],
+        ("GET", compare_path): [_json_bytes(big_compare)],
+    }
+    big_client_1, _ = _make_offline_client(big_routes)
+    slice1 = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["src/big_jp.py"],
+        diff_offset=0,
+        credentials_dir=cred_dir,
+        api_client=big_client_1,
+    )
+    assert slice1.startswith("Status: PENDING_PAGE\n")
+    assert "Page truncated: true\n" in slice1
+    assert len(slice1) <= DEFAULT_REVIEW_FETCH_OUTPUT_CHARS
+    assert len(slice1.encode("utf-8")) <= DEFAULT_REVIEW_FETCH_OUTPUT_BYTES
+    offset_match = re.search(r"Next diff_offset: (\d+)\n", slice1)
+    assert offset_match is not None
+    next_offset = int(offset_match.group(1))
+    assert next_offset > 0
+
+    big_client_2, _ = _make_offline_client(big_routes)
+    slice2 = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["src/big_jp.py"],
+        diff_offset=next_offset,
+        credentials_dir=cred_dir,
+        api_client=big_client_2,
+    )
+    assert slice2.startswith("Status: PENDING_PAGE\n")
+    assert f"Diff slice: {next_offset}.." in slice2
+    assert "Page truncated: false\n" in slice2
+    assert "relevant files" not in slice2
+    assert "all changed files" in slice2
+    assert "L400: +#" in slice2
+    assert "\ufffd" not in slice2
+    slice2_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', slice2)
+    assert slice2_nonce is not None
+    assert f'</UNTRUSTED_PR_DIFF nonce="{slice2_nonce.group(1)}">' in slice2
+
+    def _extract_diff_line_nums(page_text: str) -> list[int]:
+        match = re.search(
+            r'<UNTRUSTED_PR_DIFF nonce="[0-9a-f]+">\n([\s\S]*?)\n'
+            r'</UNTRUSTED_PR_DIFF nonce="[0-9a-f]+">',
+            page_text,
+        )
+        assert match is not None
+        return [int(num) for num in re.findall(r"(?m)^L(\d+): ", match.group(1))]
+
+    slice1_lines = _extract_diff_line_nums(slice1)
+    slice2_lines = _extract_diff_line_nums(slice2)
+    assert slice1_lines and slice2_lines
+    assert slice1_lines == list(range(1, slice1_lines[-1] + 1))
+    assert slice2_lines[0] == slice1_lines[-1] + 1
+    assert slice2_lines == list(range(slice2_lines[0], 401))
+
+    # 3b. Paging a patch_omitted file marks Page truncated: true and forces diff_truncated=true.
+    omitted_client, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            ("GET", compare_path): [_json_bytes({"files": compare_files})],
+        }
+    )
+    omitted_page = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["assets/logo.png"],
+        credentials_dir=cred_dir,
+        api_client=omitted_client,
+    )
+    assert omitted_page.startswith("Status: PENDING_PAGE\n")
+    assert "Patch omitted by GitHub: true\n" in omitted_page
+    assert "Page truncated: true\n" in omitted_page
+    assert "patch omitted by GitHub API" in omitted_page
+    assert "diff_truncated=true" in omitted_page
+    assert "diff_truncated=false" not in omitted_page
+
+    # 4. Stale head_sha pinning rejects fail-closed BEFORE calling compare_commits_diff.
+    stale_client, stale_handler = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SECOND_HEAD_SHA))
+            ],
+        }
+    )
+    stale_err = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["src/a_small.py"],
+        credentials_dir=cred_dir,
+        api_client=stale_client,
+    )
+    assert stale_err.startswith("ERROR:")
+    assert "stale_head_sha" in stale_err
+    assert "Next step:" in stale_err
+    assert not any("/compare/" in path for _, path, _ in stale_handler.requests)
+
+
+def test_fetch_pending_review_paging_validation_and_empty_match_guards(tmp_path: Path) -> None:
+    cred_dir = _write_review_credentials(
+        tmp_path / "creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    no_call_client, no_call_handler = _make_offline_client({})
+    jp_path_chunk = ("あ" * 150) + ".py"
+    oversized_jp_paths = [f"{i:02d}_{jp_path_chunk}" for i in range(15)]
+    total_jp_bytes = sum(len(p.encode("utf-8")) for p in oversized_jp_paths)
+    assert total_jp_bytes > MAX_PAGING_FILE_PATHS_TOTAL_BYTES
+
+    for bad_res in (
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha="1234567",
+            file_paths=["a.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            file_paths=["a.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=0,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["a.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            diff_offset=10,
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["a.py"],
+            diff_offset=True,
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["a.py"],
+            diff_offset=-1,
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths="a.py",
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=[f"f_{i}.py" for i in range(MAX_PAGING_FILE_PATHS + 1)],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["src/\x1ba.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["src/a\u2028b.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["src/a\u202eb.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=oversized_jp_paths,
+            api_client=no_call_client,
+        ),
+    ):
+        assert bad_res.startswith("ERROR:")
+        assert "Next step:" in bad_res
+    assert no_call_handler.requests == []
+
+    # Out-of-range diff_offset and non-matching file_paths return actionable ERROR.
+    read_token = "ghs_pagingErrToken1234567890"
+    compare_path = (
+        f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}"
+    )
+    routes: dict[tuple[str, str], list[RouteResponse]] = {
+        ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+        ("POST", "/app/installations/554433/access_tokens"): [_json_bytes({"token": read_token})],
+        ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+            _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+        ],
+        ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+            _json_bytes([])
+        ],
+        ("GET", compare_path): [
+            _json_bytes(
+                {
+                    "files": [
+                        {
+                            "filename": "a.py",
+                            "status": "added",
+                            "additions": 1,
+                            "deletions": 0,
+                            "patch": "@@ -0,0 +1,1 @@\n+x = 1\n",
+                        }
+                    ]
+                }
+            )
+        ],
+    }
+    miss_client, _ = _make_offline_client(routes)
+    miss_err = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["nonexistent.py"],
+        credentials_dir=cred_dir,
+        api_client=miss_client,
+    )
+    assert miss_err.startswith("ERROR:")
+    assert "None of the requested `file_paths`" in miss_err
+    assert read_token not in miss_err
+
+    oob_client, _ = _make_offline_client(routes)
+    oob_err = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["a.py"],
+        diff_offset=99_999,
+        credentials_dir=cred_dir,
+        api_client=oob_client,
+    )
+    assert oob_err.startswith("ERROR:")
+    assert "out of range" in oob_err
+    assert read_token not in oob_err
+
+    # Tight budget exceeding output_max_bytes / unable to fit multibyte char fails closed cleanly.
+    tight_pr = PullRequestDetail(
+        number=4,
+        html_url="https://github.com/CentralStream1341/lapis-mata/pull/4#" + ("x" * 44_000),
+        title="t",
+        body="b",
+        state="open",
+        draft=False,
+        head_sha=SAMPLE_HEAD_SHA,
+        base_sha=SAMPLE_BASE_SHA,
+        head_ref="feat/x",
+        base_ref="develop",
+        is_fork=False,
+    )
+    tight_compare = CompareDiffResult(
+        diff="日本語差分",
+        changed_files=("a.py",),
+        truncated=False,
+        file_diffs=(
+            CompareFileDiff(
+                filename="a.py",
+                status="modified",
+                additions=1,
+                deletions=0,
+                diff_section="@@ -0,0 +1,1 @@\n+あいうえお\n",
+            ),
+        ),
+    )
+    tight_err = _fetch_pending_review_page(
+        repo_slug="CentralStream1341/lapis-mata",
+        pr=tight_pr,
+        round_number=1,
+        bot_login="lapis-mata-bot[bot]",
+        compare=tight_compare,
+        file_paths=("a.py",),
+        diff_offset=0,
+        max_diff_chars=1_000,
+        minted_tokens=[read_token],
+    )
+    assert tight_err.startswith("ERROR:")
+    assert "too small" in tight_err
+    assert "Next step:" in tight_err
+    assert read_token not in tight_err

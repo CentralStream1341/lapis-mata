@@ -61,11 +61,22 @@ class PullRequestDetail:
 
 
 @dataclass(frozen=True)
+class CompareFileDiff:
+    filename: str
+    status: str
+    additions: int
+    deletions: int
+    diff_section: str
+    patch_omitted: bool = False
+
+
+@dataclass(frozen=True)
 class CompareDiffResult:
     diff: str
     changed_files: tuple[str, ...]
     truncated: bool
     truncation_reason: str | None = None
+    file_diffs: tuple[CompareFileDiff, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -700,6 +711,7 @@ class GitHubAPIClient:
 
         changed_files: list[str] = []
         diff_sections: list[str] = []
+        file_diffs: list[CompareFileDiff] = []
         omitted_patch = False
 
         for entry in raw_files:
@@ -725,11 +737,23 @@ class GitHubAPIClient:
                 f"diff --git a/{clean_name} b/{clean_name} "
                 f"({status_label}, +{add_count}/-{del_count})"
             )
+            is_patch_omitted = not isinstance(patch, str)
             if isinstance(patch, str):
-                diff_sections.append(f"{header}\n{patch}")
+                section = f"{header}\n{patch}"
             else:
                 omitted_patch = True
-                diff_sections.append(f"{header}\n... [patch omitted by GitHub API]")
+                section = f"{header}\n... [patch omitted by GitHub API]"
+            diff_sections.append(section)
+            file_diffs.append(
+                CompareFileDiff(
+                    filename=clean_name,
+                    status=status_label,
+                    additions=add_count,
+                    deletions=del_count,
+                    diff_section=section,
+                    patch_omitted=is_patch_omitted,
+                )
+            )
 
         hit_file_limit = len(raw_files) >= MAX_COMPARE_FILES_LIMIT
         truncated = omitted_patch or hit_file_limit
@@ -744,6 +768,7 @@ class GitHubAPIClient:
             changed_files=tuple(changed_files),
             truncated=truncated,
             truncation_reason="; ".join(reasons) if reasons else None,
+            file_diffs=tuple(file_diffs),
         )
 
     def get_base_file_text(
