@@ -14,14 +14,18 @@ from lapis_mata.core.review_policy import (
 )
 
 MAX_PR_TITLE_CHARS: int = 500
+MAX_PR_TITLE_BYTES: int = 1_000
 MAX_PR_BODY_CHARS: int = 8_000
+MAX_PR_BODY_BYTES: int = 6_000
 MAX_AGENTS_MD_CHARS: int = 12_000
+MAX_AGENTS_MD_BYTES: int = 12_000
 MAX_CHANGED_FILES: int = 300
+MAX_CHANGED_FILES_BYTES: int = 6_000
 
 PromptDeliveryMode = Literal["direct_json", "mcp_tool"]
 
 _NONCE_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
-_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)")
 
 
 @dataclass(frozen=True)
@@ -42,11 +46,25 @@ def _resolve_nonce(nonce: str | None) -> str:
     return cleaned.lower()
 
 
+def _truncate_utf8_bytes(text: str, *, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    marker = "\n... [truncated]"
+    marker_bytes = len(marker.encode("utf-8"))
+    if max_bytes <= marker_bytes:
+        return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    prefix = text.encode("utf-8")[: max_bytes - marker_bytes].decode("utf-8", errors="ignore")
+    return f"{prefix}{marker}"
+
+
 def _sanitize_untrusted_block(
     text: str,
     *,
     nonce: str,
     max_chars: int,
+    max_bytes: int | None = None,
     secrets_to_redact: Iterable[str] = (),
 ) -> str:
     cleaned = sanitize_untrusted_text(text)
@@ -54,7 +72,10 @@ def _sanitize_untrusted_block(
     # Strip any occurrence of the boundary nonce (case-insensitive) so untrusted data
     # cannot forge a closing delimiter tag.
     neutralized = re.sub(re.escape(nonce), "[NONCE_REDACTED]", redacted, flags=re.IGNORECASE)
-    return truncate_output(neutralized, max_chars=max_chars)
+    bounded = truncate_output(neutralized, max_chars=max_chars)
+    if max_bytes is not None:
+        bounded = _truncate_utf8_bytes(bounded, max_bytes=max_bytes)
+    return bounded
 
 
 def annotate_diff_with_line_numbers(diff: str) -> str:
@@ -67,8 +88,17 @@ def annotate_diff_with_line_numbers(diff: str) -> str:
     old_rem = 0
     new_rem = 0
 
-    for raw_line in diff.splitlines(keepends=True):
-        stripped = raw_line.rstrip("\r\n")
+    # Split strictly on LF (`\n`), never `splitlines()`, so `\f`/`\v`/`\r`/`\u2028`/`\u2029`
+    # inside diff lines cannot break hunk parsing or forge fake hunk headers.
+    parts = diff.split("\n")
+    raw_lines = [f"{part}\n" for part in parts[:-1]]
+    if parts[-1]:
+        raw_lines.append(parts[-1])
+
+    for raw_line in raw_lines:
+        stripped = raw_line[:-1] if raw_line.endswith("\n") else raw_line
+        if stripped.endswith("\r"):
+            stripped = stripped[:-1]
         if stripped.startswith("diff --git "):
             in_hunk = False
             out.append(raw_line)
@@ -219,24 +249,28 @@ def build_adversarial_review_prompt(
         request.pr_title,
         nonce=boundary_nonce,
         max_chars=MAX_PR_TITLE_CHARS,
+        max_bytes=MAX_PR_TITLE_BYTES,
         secrets_to_redact=secrets_to_redact,
     )
     safe_body = _sanitize_untrusted_block(
         request.pr_body,
         nonce=boundary_nonce,
         max_chars=MAX_PR_BODY_CHARS,
+        max_bytes=MAX_PR_BODY_BYTES,
         secrets_to_redact=secrets_to_redact,
     )
     safe_base = _sanitize_untrusted_block(
         request.base_branch,
         nonce=boundary_nonce,
         max_chars=200,
+        max_bytes=400,
         secrets_to_redact=secrets_to_redact,
     )
     safe_head = _sanitize_untrusted_block(
         request.head_branch,
         nonce=boundary_nonce,
         max_chars=200,
+        max_bytes=400,
         secrets_to_redact=secrets_to_redact,
     )
 
@@ -265,6 +299,7 @@ def build_adversarial_review_prompt(
             request.agents_md,
             nonce=boundary_nonce,
             max_chars=MAX_AGENTS_MD_CHARS,
+            max_bytes=MAX_AGENTS_MD_BYTES,
             secrets_to_redact=secrets_to_redact,
         )
         user_sections.extend(
@@ -281,15 +316,25 @@ def build_adversarial_review_prompt(
     changed_file_lines: list[str] = []
     if request.changed_files:
         shown_files = request.changed_files[:MAX_CHANGED_FILES]
+        used_bytes = 0
+        displayed = 0
+        files_byte_limit = MAX_CHANGED_FILES_BYTES - 48
         for rel_path in shown_files:
             clean_path = _sanitize_untrusted_block(
                 rel_path,
                 nonce=boundary_nonce,
                 max_chars=300,
+                max_bytes=600,
                 secrets_to_redact=secrets_to_redact,
             )
-            changed_file_lines.append(f"- {clean_path}")
-        omitted = len(request.changed_files) - len(shown_files)
+            entry_line = f"- {clean_path}"
+            entry_bytes = len(entry_line.encode("utf-8")) + 1
+            if used_bytes + entry_bytes > files_byte_limit:
+                break
+            changed_file_lines.append(entry_line)
+            used_bytes += entry_bytes
+            displayed += 1
+        omitted = len(request.changed_files) - displayed
         if omitted > 0:
             changed_file_lines.append(f"- ... (+{omitted} files omitted)")
     else:

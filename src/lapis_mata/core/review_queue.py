@@ -33,14 +33,10 @@ from lapis_mata.core.review_provider import ReviewProviderError, parse_review_re
 
 DEFAULT_REVIEW_FETCH_DIFF_CHARS: int = 30_000
 MAX_REVIEW_FETCH_DIFF_CHARS: int = 60_000
-# Backward-compatible alias for the hard upper limit of `max_diff_chars`.
-REVIEW_FETCH_MAX_DIFF_CHARS: int = MAX_REVIEW_FETCH_DIFF_CHARS
 
 DEFAULT_REVIEW_FETCH_OUTPUT_CHARS: int = 45_000
 DEFAULT_REVIEW_FETCH_OUTPUT_BYTES: int = 44_000
 MAX_REVIEW_FETCH_OUTPUT_BYTES: int = 120_000
-# Backward-compatible alias for the default output character budget.
-MAX_REVIEW_FETCH_OUTPUT_CHARS: int = DEFAULT_REVIEW_FETCH_OUTPUT_CHARS
 MAX_MODEL_LABEL_CHARS: int = 100
 REVIEW_READ_PERMISSIONS: dict[str, str] = {"contents": "read", "pull_requests": "read"}
 REVIEW_WRITE_PERMISSIONS: dict[str, str] = {"pull_requests": "write"}
@@ -142,6 +138,48 @@ def _slice_prefix_to_limits(text: str, *, max_chars: int, max_bytes: int | None)
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+_NONCE_CLOSING_TAG_RE = re.compile(r'^</([A-Z0-9_]+) nonce="([0-9a-fA-F]{16,64})">$')
+_PROMPT_BOUNDARY_TAGS: tuple[str, ...] = (
+    "REPOSITORY_GUIDELINES",
+    "UNTRUSTED_PR_METADATA",
+    "UNTRUSTED_PR_DIFF",
+)
+
+
+def _trim_partial_boundary_tag(prefix: str, *, all_tag_markers: tuple[str, ...]) -> str:
+    last_nl = prefix.rfind("\n")
+    tail_line = prefix[last_nl + 1 :]
+    if tail_line.startswith("<") and any(
+        marker.startswith(tail_line) for marker in all_tag_markers
+    ):
+        return prefix[: max(0, last_nl)]
+    return prefix
+
+
+def _resolve_active_closing_tags(prefix: str, *, default_closing_tag: str) -> str:
+    if not default_closing_tag:
+        return ""
+    match = _NONCE_CLOSING_TAG_RE.match(default_closing_tag)
+    if match is None:
+        return default_closing_tag
+    default_tag_name, nonce = match.group(1), match.group(2)
+    tag_names = (
+        _PROMPT_BOUNDARY_TAGS
+        if default_tag_name in _PROMPT_BOUNDARY_TAGS
+        else (*_PROMPT_BOUNDARY_TAGS, default_tag_name)
+    )
+    open_tags: list[tuple[int, str]] = []
+    for tag_name in tag_names:
+        open_pos = prefix.rfind(f'<{tag_name} nonce="{nonce}">')
+        close_pos = prefix.rfind(f'</{tag_name} nonce="{nonce}">')
+        if open_pos != -1 and open_pos > close_pos:
+            open_tags.append((open_pos, tag_name))
+    if not open_tags:
+        return ""
+    open_tags.sort(key=lambda item: item[0], reverse=True)
+    return "\n".join(f'</{tag_name} nonce="{nonce}">' for _, tag_name in open_tags)
+
+
 def _format_bounded_pending_output(
     *,
     header_lines: list[str],
@@ -168,17 +206,44 @@ def _format_bounded_pending_output(
     if fits_chars and fits_bytes:
         bounded_prompt = safe_prompt_body
     elif closing_tag:
-        suffix = f"\n... [truncated]\n{closing_tag}"
-        suffix_bytes = len(suffix.encode("utf-8"))
-        if char_budget > len(suffix) and (byte_budget is None or byte_budget > suffix_bytes):
-            inner_char_budget = char_budget - len(suffix)
-            inner_byte_budget = None if byte_budget is None else byte_budget - suffix_bytes
+        match = _NONCE_CLOSING_TAG_RE.match(closing_tag)
+        if match is not None:
+            nonce = match.group(2)
+            tag_names = (
+                _PROMPT_BOUNDARY_TAGS
+                if match.group(1) in _PROMPT_BOUNDARY_TAGS
+                else (*_PROMPT_BOUNDARY_TAGS, match.group(1))
+            )
+            all_tag_markers = tuple(
+                marker
+                for t in tag_names
+                for marker in (f'<{t} nonce="{nonce}">', f'</{t} nonce="{nonce}">')
+            )
+            max_close_chars = max(len(f'</{t} nonce="{nonce}">') for t in tag_names)
+            max_close_bytes = max(len(f'</{t} nonce="{nonce}">'.encode()) for t in tag_names)
+        else:
+            all_tag_markers = (closing_tag,)
+            max_close_chars = len(closing_tag)
+            max_close_bytes = len(closing_tag.encode("utf-8"))
+
+        trunc_marker = "\n... [truncated]"
+        reserve_chars = len(trunc_marker) + 1 + max_close_chars
+        reserve_bytes = len(trunc_marker.encode("utf-8")) + 1 + max_close_bytes
+        if char_budget > reserve_chars and (byte_budget is None or byte_budget > reserve_bytes):
+            inner_char_budget = char_budget - reserve_chars
+            inner_byte_budget = None if byte_budget is None else byte_budget - reserve_bytes
             prefix = _slice_prefix_to_limits(
                 safe_prompt_body,
                 max_chars=inner_char_budget,
                 max_bytes=inner_byte_budget,
             )
-            bounded_prompt = f"{prefix}{suffix}"
+            prefix = _trim_partial_boundary_tag(prefix, all_tag_markers=all_tag_markers)
+            active_close = _resolve_active_closing_tags(prefix, default_closing_tag=closing_tag)
+            bounded_prompt = (
+                f"{prefix}{trunc_marker}\n{active_close}"
+                if active_close
+                else f"{prefix}{trunc_marker}"
+            )
         else:
             bounded_prompt = _slice_prefix_to_limits(
                 safe_prompt_body,
@@ -500,25 +565,31 @@ def fetch_pending_review(
                 if start_idx != -1 and end_idx != -1:
                     diff_text = built.user_prompt[start_idx + len(start_marker) : end_idx]
                     cur_diff_chars = len(diff_text)
-                    avg_bpc = max(
-                        1.0,
-                        len(diff_text.encode("utf-8")) / max(1, cur_diff_chars),
-                    )
+                    cur_diff_bytes = len(diff_text.encode("utf-8"))
                 else:
+                    diff_text = ""
                     cur_diff_chars = min(built.original_diff_chars, active_diff_limit)
-                    avg_bpc = 1.0
+                    cur_diff_bytes = cur_diff_chars
 
                 char_excess = max(0, recalc_chars - output_max_chars)
                 byte_excess = max(0, recalc_bytes - output_max_bytes)
-                target_chars = (
-                    cur_diff_chars - char_excess - 128 if char_excess > 0 else cur_diff_chars
+                notice_reserve = 96
+                target_total_chars = (
+                    max(1, cur_diff_chars - char_excess - 32) if char_excess > 0 else cur_diff_chars
                 )
-                target_by_bytes = (
-                    cur_diff_chars - int(byte_excess / avg_bpc) - 256
-                    if byte_excess > 0
-                    else cur_diff_chars
-                )
-                shrunk = max(1, min(target_chars, target_by_bytes))
+                if byte_excess > 0 and diff_text:
+                    target_diff_bytes = max(0, cur_diff_bytes - byte_excess - 32)
+                    if target_diff_bytes <= notice_reserve:
+                        shrunk = max(1, target_diff_bytes)
+                    else:
+                        keep_prefix = _slice_prefix_to_limits(
+                            diff_text,
+                            max_chars=max(0, target_total_chars - notice_reserve),
+                            max_bytes=target_diff_bytes - notice_reserve,
+                        )
+                        shrunk = max(1, len(keep_prefix) + notice_reserve)
+                else:
+                    shrunk = max(1, target_total_chars)
                 if shrunk >= active_diff_limit:
                     if active_diff_limit <= 1:
                         break

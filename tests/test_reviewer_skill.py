@@ -129,6 +129,7 @@ def test_lapis_mata_reviewer_skill_frontmatter_rules_and_links() -> None:
 def test_reviewer_schema_reference_json_examples_parse_and_format() -> None:
     assert SCHEMA_REF_FILE.is_file()
     schema_text = SCHEMA_REF_FILE.read_text(encoding="utf-8")
+    assert "L<行番号>:" in schema_text
     json_blocks = _JSON_FENCE_RE.findall(schema_text)
     assert len(json_blocks) >= 2
 

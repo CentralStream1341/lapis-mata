@@ -22,8 +22,6 @@ from lapis_mata.core import (
     MAX_OUTPUT_CHARS,
     MAX_REVIEW_FETCH_DIFF_CHARS,
     MAX_REVIEW_FETCH_OUTPUT_BYTES,
-    MAX_REVIEW_FETCH_OUTPUT_CHARS,
-    REVIEW_FETCH_MAX_DIFF_CHARS,
     REVIEW_READ_PERMISSIONS,
     REVIEW_WRITE_PERMISSIONS,
     evaluate_queue_eligibility,
@@ -966,7 +964,7 @@ def test_fetch_pending_review_validates_inputs_and_bounds_output() -> None:
     bad_pr = fetch_pending_review(pr_number=-1)
     assert bad_pr.startswith("ERROR:")
 
-    bad_max = fetch_pending_review(max_diff_chars=REVIEW_FETCH_MAX_DIFF_CHARS + 1)
+    bad_max = fetch_pending_review(max_diff_chars=MAX_REVIEW_FETCH_DIFF_CHARS + 1)
     assert bad_max.startswith("ERROR:")
     assert len(bad_max) <= MAX_OUTPUT_CHARS
 
@@ -1042,7 +1040,7 @@ def test_fetch_pending_review_preserves_nonce_closing_tag_on_45k_truncation_and_
         api_client=client_large,
     )
     assert out_large.startswith("Status: PENDING\n")
-    assert len(out_large) <= MAX_REVIEW_FETCH_OUTPUT_CHARS
+    assert len(out_large) <= DEFAULT_REVIEW_FETCH_OUTPUT_CHARS
     assert "Diff truncated: true\n" in out_large
     assert "diff_truncated=true" in out_large
     nonce_match = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', out_large)
@@ -1096,7 +1094,7 @@ def test_fetch_pending_review_preserves_nonce_closing_tag_on_45k_truncation_and_
     assert "Diff truncated: true\n" in out_406
     assert "Diff truncation note:" in out_406
     assert "406" in out_406
-    assert len(out_406) <= MAX_REVIEW_FETCH_OUTPUT_CHARS
+    assert len(out_406) <= DEFAULT_REVIEW_FETCH_OUTPUT_CHARS
     nonce_406 = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', out_406)
     assert nonce_406 is not None
     assert f'</UNTRUSTED_PR_DIFF nonce="{nonce_406.group(1)}">' in out_406
@@ -1413,3 +1411,221 @@ def test_fetch_pending_review_enforces_utf8_byte_budget_and_large_pr_scaling(
     assert "\ufffd" not in bounded
     assert tight_close in bounded
     assert bounded.index(tight_close) < bounded.index("\nNext step:")
+
+
+def test_fetch_pending_review_preserves_balanced_tags_with_huge_non_diff_and_skewed_diff(
+    tmp_path: Path,
+) -> None:
+    cred_dir = _write_review_credentials(
+        tmp_path / "creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    read_token = "ghs_nonDiffAndSkewedTestToken123456"
+
+    # Case A: Oversized Japanese AGENTS.md + PR body + 300 Japanese changed files + small diff.
+    huge_agents_bytes = ("# 日本語規約\n" + ("規" * 12_000)).encode("utf-8")
+    b64_huge_agents = base64.b64encode(huge_agents_bytes).decode("ascii")
+    many_jp_files: list[dict[str, object]] = [
+        {
+            "filename": "docs/日本語ファイル_000.md",
+            "status": "added",
+            "additions": 2,
+            "deletions": 0,
+            "patch": "@@ -0,0 +1,2 @@\n+hello = 1\n+world = 2\n",
+        },
+        *[
+            {
+                "filename": f"docs/日本語ファイル_{i:03d}.md",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 0,
+            }
+            for i in range(1, 300)
+        ],
+    ]
+    non_diff_client, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(
+                    _pr_payload(
+                        number=4,
+                        head_sha=SAMPLE_HEAD_SHA,
+                        body="説" * 8_000,
+                        changed_files=300,
+                    )
+                )
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}",
+            ): [_json_bytes({"files": many_jp_files})],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(huge_agents_bytes),
+                        "content": b64_huge_agents,
+                    }
+                )
+            ],
+        }
+    )
+    non_diff_out = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        credentials_dir=cred_dir,
+        api_client=non_diff_client,
+    )
+    assert non_diff_out.startswith("Status: PENDING\n")
+    assert len(non_diff_out.encode("utf-8")) <= DEFAULT_REVIEW_FETCH_OUTPUT_BYTES
+    nonce_match = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', non_diff_out)
+    assert nonce_match is not None
+    nonce_val = nonce_match.group(1)
+    next_step_pos = non_diff_out.index("\nNext step:")
+    for tag in ("REPOSITORY_GUIDELINES", "UNTRUSTED_PR_METADATA", "UNTRUSTED_PR_DIFF"):
+        open_tag = f'<{tag} nonce="{nonce_val}">'
+        close_tag = f'</{tag} nonce="{nonce_val}">'
+        assert open_tag in non_diff_out
+        assert close_tag in non_diff_out
+        assert non_diff_out.index(open_tag) < non_diff_out.index(close_tag) < next_step_pos
+
+    # Case B: Direct safety net closes ONLY the open nonce tag at cut point.
+    test_nonce = "0123456789abcdef0123456789abcdef"
+    diff_close = f'</UNTRUSTED_PR_DIFF nonce="{test_nonce}">'
+    guidelines_body = (
+        f'<REPOSITORY_GUIDELINES nonce="{test_nonce}">\n'
+        + ("規" * 300)
+        + f'\n</REPOSITORY_GUIDELINES nonce="{test_nonce}">\n'
+        + f'<UNTRUSTED_PR_METADATA nonce="{test_nonce}">\nmetadata\n'
+        + f'</UNTRUSTED_PR_METADATA nonce="{test_nonce}">\n'
+        + f'<UNTRUSTED_PR_DIFF nonce="{test_nonce}">\n+ok\n{diff_close}'
+    )
+    cut_in_guidelines = _format_bounded_pending_output(
+        header_lines=["Status: PENDING"],
+        prompt_body=guidelines_body,
+        footer_line="Next step: retry.",
+        secrets=[],
+        max_chars=5_000,
+        max_bytes=450,
+        closing_tag=diff_close,
+    )
+    assert f'</REPOSITORY_GUIDELINES nonce="{test_nonce}">' in cut_in_guidelines
+    assert diff_close not in cut_in_guidelines
+
+    metadata_body = (
+        f'<REPOSITORY_GUIDELINES nonce="{test_nonce}">\nok\n'
+        f'</REPOSITORY_GUIDELINES nonce="{test_nonce}">\n'
+        f'<UNTRUSTED_PR_METADATA nonce="{test_nonce}">\n'
+        + ("メ" * 300)
+        + f'\n</UNTRUSTED_PR_METADATA nonce="{test_nonce}">\n'
+        + f'<UNTRUSTED_PR_DIFF nonce="{test_nonce}">\n+ok\n{diff_close}'
+    )
+    cut_in_metadata = _format_bounded_pending_output(
+        header_lines=["Status: PENDING"],
+        prompt_body=metadata_body,
+        footer_line="Next step: retry.",
+        secrets=[],
+        max_chars=5_000,
+        max_bytes=550,
+        closing_tag=diff_close,
+    )
+    assert f'</UNTRUSTED_PR_METADATA nonce="{test_nonce}">' in cut_in_metadata
+    assert diff_close not in cut_in_metadata
+
+    cut_before_tags = _format_bounded_pending_output(
+        header_lines=["Status: PENDING"],
+        prompt_body=("S" * 400) + "\n" + metadata_body,
+        footer_line="Next step: retry.",
+        secrets=[],
+        max_chars=300,
+        max_bytes=300,
+        closing_tag=diff_close,
+    )
+    assert "</" not in cut_before_tags
+
+    # Case C: Skewed JP-first + ASCII-tail diff converges cleanly without hard emergency cut.
+    b64_small_agents = base64.b64encode(b"# Base AGENTS\n").decode("ascii")
+    jp_first_patch = "@@ -0,0 +1,240 @@\n" + "".join(
+        f"+# 日本語項目{i:03d}_" + ("あ" * 32) + "\n" for i in range(240)
+    )
+    ascii_tail_patch = "@@ -0,0 +1,420 @@\n" + "".join(
+        f"+var_{i:04d} = " + ("x" * 30) + "\n" for i in range(420)
+    )
+    skewed_client, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/5"): [
+                _json_bytes(_pr_payload(number=5, head_sha=SECOND_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/5/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SECOND_HEAD_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "files": [
+                            {
+                                "filename": "docs/a_jp.md",
+                                "status": "added",
+                                "additions": 240,
+                                "deletions": 0,
+                                "patch": jp_first_patch,
+                            },
+                            {
+                                "filename": "src/z_ascii.py",
+                                "status": "added",
+                                "additions": 420,
+                                "deletions": 0,
+                                "patch": ascii_tail_patch,
+                            },
+                        ]
+                    }
+                )
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(b"# Base AGENTS\n"),
+                        "content": b64_small_agents,
+                    }
+                )
+            ],
+        }
+    )
+    skewed_out = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=5,
+        credentials_dir=cred_dir,
+        api_client=skewed_client,
+    )
+    assert skewed_out.startswith("Status: PENDING\n")
+    assert len(skewed_out.encode("utf-8")) <= DEFAULT_REVIEW_FETCH_OUTPUT_BYTES
+    assert "Diff truncated: true\n" in skewed_out
+    assert "DIFF TRUNCATED:" in skewed_out
+    skewed_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', skewed_out)
+    assert skewed_nonce is not None
+    skewed_close = f'</UNTRUSTED_PR_DIFF nonce="{skewed_nonce.group(1)}">'
+    assert skewed_close in skewed_out
+    assert skewed_out.index(skewed_close) < skewed_out.index("\nNext step:")
