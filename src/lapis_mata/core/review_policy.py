@@ -60,6 +60,8 @@ class DiffBudgetResult:
 class ReviewCommentRecord:
     body: str
     author_login: str = ""
+    author_association: str = ""
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
