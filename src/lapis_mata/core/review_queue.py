@@ -1,0 +1,625 @@
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal
+
+from lapis_mata.core.github_api import (
+    MAX_COMPARE_FILES_LIMIT,
+    GitHubAPIClient,
+    GitHubAPIError,
+    PullRequestDetail,
+)
+from lapis_mata.core.github_auth import (
+    GitHubAuthError,
+    load_github_app_config_for_review,
+    mint_installation_token,
+    resolve_app_bot_login,
+)
+from lapis_mata.core.redaction import format_error, redact_secrets, truncate_output
+from lapis_mata.core.review_policy import (
+    ReviewRequest,
+    ReviewResult,
+    format_review_comment,
+    has_reviewed_sha,
+    next_review_round,
+    normalize_commit_sha,
+    sanitize_untrusted_text,
+)
+from lapis_mata.core.review_prompt import BuiltReviewPrompt, build_adversarial_review_prompt
+from lapis_mata.core.review_provider import ReviewProviderError, parse_review_response_json
+
+REVIEW_FETCH_MAX_DIFF_CHARS: int = 30_000
+MAX_REVIEW_FETCH_OUTPUT_CHARS: int = 45_000
+MAX_MODEL_LABEL_CHARS: int = 100
+REVIEW_READ_PERMISSIONS: dict[str, str] = {"contents": "read", "pull_requests": "read"}
+REVIEW_WRITE_PERMISSIONS: dict[str, str] = {"pull_requests": "write"}
+GITHUB_ACTIONS_BOT_LOGIN: str = "github-actions[bot]"
+DEFAULT_PULL_REVIEWER_PROVIDER: str = "lapis-mata-pull-reviewer"
+DEFAULT_PULL_REVIEWER_MODEL_LABEL: str = "antigravity-reviewer"
+
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+QueueEligibilityAction = Literal["allow", "skip", "reject"]
+QueueEligibilityReason = Literal[
+    "eligible",
+    "fork_pr",
+    "pr_not_open",
+    "draft_pr",
+    "stale_head_sha",
+    "already_reviewed_sha",
+]
+
+
+@dataclass(frozen=True)
+class QueueEligibilityDecision:
+    action: QueueEligibilityAction
+    reason: QueueEligibilityReason
+
+    @property
+    def is_allowed(self) -> bool:
+        return self.action == "allow"
+
+
+@dataclass(frozen=True)
+class _PendingReviewItem:
+    repo_slug: str
+    pr: PullRequestDetail
+    round_number: int
+    read_token: str
+
+
+def evaluate_queue_eligibility(
+    *,
+    is_fork: bool,
+    is_open: bool,
+    is_draft: bool,
+    sha_matches_head: bool,
+    already_reviewed_sha: bool,
+) -> QueueEligibilityDecision:
+    """Evaluate PR queue fetch/post eligibility (matches review_queue_policy.json 1:1)."""
+    if is_fork:
+        return QueueEligibilityDecision(action="reject", reason="fork_pr")
+    if not is_open:
+        return QueueEligibilityDecision(action="reject", reason="pr_not_open")
+    if is_draft:
+        return QueueEligibilityDecision(action="skip", reason="draft_pr")
+    if not sha_matches_head:
+        return QueueEligibilityDecision(action="reject", reason="stale_head_sha")
+    if already_reviewed_sha:
+        return QueueEligibilityDecision(action="skip", reason="already_reviewed_sha")
+    return QueueEligibilityDecision(action="allow", reason="eligible")
+
+
+def _validate_repo_slug(repo: str, *, allow_empty: bool) -> str:
+    cleaned = repo.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError("`repo` must be a non-empty 'owner/repo' slug.")
+    if not _REPO_SLUG_RE.match(cleaned):
+        raise ValueError(f"`repo` must be an 'owner/repo' slug (got {repo!r}).")
+    return cleaned
+
+
+def _validate_pr_number(pr_number: int, *, allow_zero: bool) -> int:
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int):
+        raise ValueError("`pr_number` must be an integer.")
+    if allow_zero:
+        if pr_number < 0:
+            raise ValueError("`pr_number` must be >= 0.")
+    elif pr_number < 1:
+        raise ValueError("`pr_number` must be >= 1.")
+    return pr_number
+
+
+def _format_bounded_pending_output(
+    *,
+    header_lines: list[str],
+    prompt_body: str,
+    footer_line: str,
+    secrets: list[str],
+    max_chars: int = MAX_REVIEW_FETCH_OUTPUT_CHARS,
+    closing_tag: str = "",
+) -> str:
+    header_block = "\n".join(header_lines) + "\n\n"
+    footer_block = f"\n\n{footer_line}"
+    fixed_len = len(header_block) + len(footer_block)
+    budget = max(0, max_chars - fixed_len)
+    if len(prompt_body) <= budget:
+        bounded_prompt = prompt_body
+    elif closing_tag and budget > len(closing_tag) + 32:
+        suffix = f"\n... [truncated]\n{closing_tag}"
+        inner_budget = max(0, budget - len(suffix))
+        bounded_prompt = f"{prompt_body[:inner_budget]}{suffix}"
+    else:
+        bounded_prompt = truncate_output(prompt_body, max_chars=budget, keep_tail=False)
+    combined = f"{header_block}{bounded_prompt}{footer_block}"
+    return redact_secrets(combined, secrets)
+
+
+def fetch_pending_review(
+    *,
+    repo: str = "",
+    pr_number: int = 0,
+    max_diff_chars: int = REVIEW_FETCH_MAX_DIFF_CHARS,
+    credentials_dir: Path | None = None,
+    api_client: GitHubAPIClient | None = None,
+) -> str:
+    """Fetch the next eligible unreviewed PR payload (read-only API, nonce-isolated)."""
+    try:
+        cleaned_repo = _validate_repo_slug(repo, allow_empty=True)
+        validated_pr = _validate_pr_number(pr_number, allow_zero=True)
+        if (
+            isinstance(max_diff_chars, bool)
+            or not isinstance(max_diff_chars, int)
+            or max_diff_chars < 1
+            or max_diff_chars > REVIEW_FETCH_MAX_DIFF_CHARS
+        ):
+            raise ValueError(
+                f"`max_diff_chars` must be between 1 and {REVIEW_FETCH_MAX_DIFF_CHARS} "
+                f"(got {max_diff_chars!r})."
+            )
+    except ValueError as exc:
+        return format_error(
+            str(exc),
+            "Pass a valid `repo` ('owner/repo' or ''), non-negative `pr_number`, "
+            f"and `max_diff_chars` in 1..{REVIEW_FETCH_MAX_DIFF_CHARS}.",
+        )
+
+    minted_tokens: list[str] = []
+    client = api_client or GitHubAPIClient()
+
+    try:
+        config = load_github_app_config_for_review(
+            expected_repo_full_name=cleaned_repo or None,
+            credentials_dir=credentials_dir,
+        )
+        if validated_pr > 0 and not cleaned_repo:
+            if len(config.allowed_repositories) == 1:
+                cleaned_repo = next(iter(config.allowed_repositories))
+            else:
+                return format_error(
+                    "`repo` is required when `pr_number` is specified across multiple "
+                    "allowed repositories.",
+                    "Pass `repo='owner/repo'` alongside `pr_number`.",
+                )
+
+        bot_login = resolve_app_bot_login(config, client)
+        trusted_authors = frozenset({bot_login, GITHUB_ACTIONS_BOT_LOGIN})
+        target_repos = [cleaned_repo] if cleaned_repo else sorted(config.allowed_repositories)
+
+        pending: list[_PendingReviewItem] = []
+
+        for repo_slug in target_repos:
+            owner, repo_name = repo_slug.split("/", 1)
+            read_token = mint_installation_token(
+                config,
+                repo_name,
+                client,
+                permissions=REVIEW_READ_PERMISSIONS,
+            )
+            minted_tokens.append(read_token)
+
+            if validated_pr > 0:
+                pr = client.get_pull_request(
+                    token=read_token,
+                    owner=owner,
+                    repo=repo_name,
+                    pull_number=validated_pr,
+                )
+                early = evaluate_queue_eligibility(
+                    is_fork=pr.is_fork,
+                    is_open=(pr.state.lower() == "open"),
+                    is_draft=pr.draft,
+                    sha_matches_head=True,
+                    already_reviewed_sha=False,
+                )
+                if not early.is_allowed:
+                    if early.action == "reject":
+                        return format_error(
+                            f"PR #{validated_pr} in `{repo_slug}` is rejected from review "
+                            f"(reason={early.reason}).",
+                            "Review only open, non-fork pull requests.",
+                            secrets=minted_tokens,
+                        )
+                    return (
+                        f"Status: SKIPPED\nRepository: {repo_slug}\n"
+                        f"PR: #{validated_pr}\nReason: {early.reason}"
+                    )
+
+                comments = client.list_pr_comments(
+                    token=read_token,
+                    owner=owner,
+                    repo=repo_name,
+                    pull_number=pr.number,
+                )
+                decision = evaluate_queue_eligibility(
+                    is_fork=pr.is_fork,
+                    is_open=(pr.state.lower() == "open"),
+                    is_draft=pr.draft,
+                    sha_matches_head=True,
+                    already_reviewed_sha=has_reviewed_sha(
+                        comments,
+                        pr.head_sha,
+                        trusted_authors=trusted_authors,
+                    ),
+                )
+                if not decision.is_allowed:
+                    return (
+                        f"Status: SKIPPED\nRepository: {repo_slug}\n"
+                        f"PR: #{validated_pr}\nHead SHA: {pr.head_sha}\n"
+                        f"Reason: {decision.reason}"
+                    )
+
+                round_number = next_review_round(comments, trusted_authors=trusted_authors)
+                pending.append(
+                    _PendingReviewItem(
+                        repo_slug=repo_slug,
+                        pr=pr,
+                        round_number=round_number,
+                        read_token=read_token,
+                    )
+                )
+                break
+
+            open_prs = client.list_open_pull_requests(
+                token=read_token,
+                owner=owner,
+                repo=repo_name,
+            )
+            for pr in open_prs:
+                # Fail-closed gate: never fetch comments or leak metadata for fork/draft PRs.
+                early = evaluate_queue_eligibility(
+                    is_fork=pr.is_fork,
+                    is_open=(pr.state.lower() == "open"),
+                    is_draft=pr.draft,
+                    sha_matches_head=True,
+                    already_reviewed_sha=False,
+                )
+                if not early.is_allowed:
+                    continue
+
+                comments = client.list_pr_comments(
+                    token=read_token,
+                    owner=owner,
+                    repo=repo_name,
+                    pull_number=pr.number,
+                )
+                decision = evaluate_queue_eligibility(
+                    is_fork=pr.is_fork,
+                    is_open=(pr.state.lower() == "open"),
+                    is_draft=pr.draft,
+                    sha_matches_head=True,
+                    already_reviewed_sha=has_reviewed_sha(
+                        comments,
+                        pr.head_sha,
+                        trusted_authors=trusted_authors,
+                    ),
+                )
+                if not decision.is_allowed:
+                    continue
+
+                round_number = next_review_round(comments, trusted_authors=trusted_authors)
+                pending.append(
+                    _PendingReviewItem(
+                        repo_slug=repo_slug,
+                        pr=pr,
+                        round_number=round_number,
+                        read_token=read_token,
+                    )
+                )
+
+        if not pending:
+            return (
+                "Status: EMPTY\nPending queue: 0 PRs\nNo eligible unreviewed pull requests found."
+            )
+
+        selected = pending[0]
+        remaining = pending[1:]
+        sel_owner, sel_repo_name = selected.repo_slug.split("/", 1)
+
+        compare = client.compare_commits_diff(
+            token=selected.read_token,
+            owner=sel_owner,
+            repo=sel_repo_name,
+            base_sha=selected.pr.base_sha,
+            head_sha=selected.pr.head_sha,
+        )
+        base_agents_md = client.get_base_file_text(
+            token=selected.read_token,
+            owner=sel_owner,
+            repo=sel_repo_name,
+            path="AGENTS.md",
+            ref=selected.pr.base_sha,
+        )
+
+        request = ReviewRequest(
+            pr_number=selected.pr.number,
+            head_sha=selected.pr.head_sha,
+            base_branch=selected.pr.base_ref,
+            head_branch=selected.pr.head_ref,
+            pr_title=selected.pr.title,
+            pr_body=selected.pr.body,
+            diff=compare.diff,
+            changed_files=compare.changed_files,
+            round_number=selected.round_number,
+            agents_md=base_agents_md,
+            max_diff_chars=max_diff_chars,
+        )
+        built = build_adversarial_review_prompt(request, secrets_to_redact=minted_tokens)
+        over_300_files = (
+            selected.pr.changed_files_count is not None
+            and selected.pr.changed_files_count >= MAX_COMPARE_FILES_LIMIT
+        )
+        diff_truncated = compare.truncated or built.diff_truncated or over_300_files
+
+        remaining_summary = (
+            ", ".join(
+                f"{item.repo_slug}#{item.pr.number} sha={item.pr.head_sha[:7]} "
+                f"round={item.round_number}"
+                for item in remaining
+            )
+            if remaining
+            else "none"
+        )
+
+        def _build_next_step(truncated_flag: bool) -> str:
+            return (
+                f"Review the untrusted PR payload strictly against repository guidelines without "
+                f"editing files or running shell commands, then call `post_review_result` with "
+                f"repo={selected.repo_slug!r}, pr_number={selected.pr.number}, "
+                f"head_sha={selected.pr.head_sha!r}, "
+                f"diff_truncated={str(truncated_flag).lower()}, and strict JSON `review_json`."
+            )
+
+        def _build_prompt_body(built_prompt: BuiltReviewPrompt) -> str:
+            return (
+                "=== SYSTEM INSTRUCTIONS FOR REVIEWER ===\n"
+                f"{built_prompt.system_prompt}\n\n"
+                "=== REVIEW PAYLOAD ===\n"
+                f"{built_prompt.user_prompt}"
+            )
+
+        def _build_headers(truncated_flag: bool) -> list[str]:
+            lines = [
+                "Status: PENDING",
+                f"Repository: {selected.repo_slug}",
+                f"PR: #{selected.pr.number} ({selected.pr.html_url})",
+                f"Head SHA: {selected.pr.head_sha}",
+                f"Base SHA: {selected.pr.base_sha}",
+                f"Round: {selected.round_number}",
+                f"Bot login: {bot_login}",
+                f"Diff truncated: {str(truncated_flag).lower()}",
+            ]
+            if compare.truncation_reason:
+                lines.append(f"Diff truncation note: {compare.truncation_reason}")
+            lines.append(f"Remaining queue ({len(remaining)}): {remaining_summary}")
+            return lines
+
+        next_step = _build_next_step(diff_truncated)
+        prompt_body = _build_prompt_body(built)
+        initial_headers = _build_headers(diff_truncated)
+        projected_len = (
+            len("\n".join(initial_headers) + "\n\n")
+            + len(prompt_body)
+            + len(f"\n\nNext step: {next_step}")
+        )
+        closing_tag = f'</UNTRUSTED_PR_DIFF nonce="{built.nonce}">'
+        if projected_len > MAX_REVIEW_FETCH_OUTPUT_CHARS:
+            diff_truncated = True
+            next_step = _build_next_step(True)
+            initial_headers = _build_headers(True)
+            recalculated_len = (
+                len("\n".join(initial_headers) + "\n\n")
+                + len(prompt_body)
+                + len(f"\n\nNext step: {next_step}")
+            )
+            excess = recalculated_len - MAX_REVIEW_FETCH_OUTPUT_CHARS
+            if excess > 0:
+                current_diff_chars = min(built.original_diff_chars, max_diff_chars)
+                shrunk_diff_chars = max(1, current_diff_chars - excess - 256)
+                if shrunk_diff_chars < max_diff_chars:
+                    built = build_adversarial_review_prompt(
+                        replace(request, max_diff_chars=shrunk_diff_chars),
+                        nonce=built.nonce,
+                        secrets_to_redact=minted_tokens,
+                    )
+                    prompt_body = _build_prompt_body(built)
+
+        return _format_bounded_pending_output(
+            header_lines=initial_headers,
+            prompt_body=prompt_body,
+            footer_line=f"Next step: {next_step}",
+            secrets=minted_tokens,
+            max_chars=MAX_REVIEW_FETCH_OUTPUT_CHARS,
+            closing_tag=closing_tag,
+        )
+    except GitHubAuthError as exc:
+        return format_error(exc.message, exc.next_step, secrets=minted_tokens)
+    except (GitHubAPIError, ValueError) as exc:
+        return format_error(
+            str(exc),
+            "Verify GitHub App permissions and repository access, then retry.",
+            secrets=minted_tokens,
+        )
+
+
+def post_review_result(
+    *,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    review_json: str,
+    model_label: str = DEFAULT_PULL_REVIEWER_MODEL_LABEL,
+    diff_truncated: bool = False,
+    credentials_dir: Path | None = None,
+    api_client: GitHubAPIClient | None = None,
+) -> str:
+    """Validate structured JSON review and append round-numbered comment after TOCTOU checks."""
+    if os.environ.get("LAPIS_MATA_CHECK_ACTIVE") == "1":
+        return format_error(
+            "Refusing to run `post_review_result` inside an active verification check "
+            "(`LAPIS_MATA_CHECK_ACTIVE=1`).",
+            "Call `post_review_result` only from an interactive or scheduled reviewer session.",
+        )
+
+    try:
+        cleaned_repo = _validate_repo_slug(repo, allow_empty=False)
+        validated_pr = _validate_pr_number(pr_number, allow_zero=False)
+        normalized_sha = normalize_commit_sha(head_sha)
+        clean_model_label = truncate_output(
+            sanitize_untrusted_text(model_label.strip()),
+            max_chars=MAX_MODEL_LABEL_CHARS,
+        ).strip()
+        if not clean_model_label:
+            raise ValueError("`model_label` must be a non-empty string.")
+        parsed_result = parse_review_response_json(
+            review_json,
+            provider=DEFAULT_PULL_REVIEWER_PROVIDER,
+            model=clean_model_label,
+            diff_truncated=bool(diff_truncated),
+        )
+    except (ValueError, ReviewProviderError) as exc:
+        return format_error(
+            str(exc),
+            "Pass valid `repo`, positive `pr_number`, 7..40-char `head_sha`, non-empty "
+            "`model_label`, and schema-compliant JSON `review_json`.",
+        )
+
+    minted_tokens: list[str] = []
+    client = api_client or GitHubAPIClient()
+
+    try:
+        config = load_github_app_config_for_review(
+            expected_repo_full_name=cleaned_repo,
+            credentials_dir=credentials_dir,
+        )
+        bot_login = resolve_app_bot_login(config, client)
+        trusted_authors = frozenset({bot_login, GITHUB_ACTIONS_BOT_LOGIN})
+
+        owner, repo_name = cleaned_repo.split("/", 1)
+        write_token = mint_installation_token(
+            config,
+            repo_name,
+            client,
+            permissions=REVIEW_WRITE_PERMISSIONS,
+        )
+        minted_tokens.append(write_token)
+
+        pr = client.get_pull_request(
+            token=write_token,
+            owner=owner,
+            repo=repo_name,
+            pull_number=validated_pr,
+        )
+        early = evaluate_queue_eligibility(
+            is_fork=pr.is_fork,
+            is_open=(pr.state.lower() == "open"),
+            is_draft=pr.draft,
+            sha_matches_head=(pr.head_sha == normalized_sha),
+            already_reviewed_sha=False,
+        )
+        if not early.is_allowed:
+            if early.action == "skip":
+                return (
+                    f"Status: SKIPPED\nRepository: {cleaned_repo}\n"
+                    f"PR: #{validated_pr}\nReason: {early.reason}"
+                )
+            return format_error(
+                f"Refused to post review on `{cleaned_repo}` PR #{validated_pr} "
+                f"(reason={early.reason}, current_head_sha={pr.head_sha}, "
+                f"expected_head_sha={normalized_sha}).",
+                "Re-run `fetch_pending_review` to inspect the latest PR state.",
+                secrets=minted_tokens,
+            )
+
+        comments = client.list_pr_comments(
+            token=write_token,
+            owner=owner,
+            repo=repo_name,
+            pull_number=validated_pr,
+        )
+        already_reviewed = has_reviewed_sha(
+            comments,
+            normalized_sha,
+            trusted_authors=trusted_authors,
+        )
+        decision = evaluate_queue_eligibility(
+            is_fork=pr.is_fork,
+            is_open=(pr.state.lower() == "open"),
+            is_draft=pr.draft,
+            sha_matches_head=(pr.head_sha == normalized_sha),
+            already_reviewed_sha=already_reviewed,
+        )
+        if not decision.is_allowed:
+            if decision.action == "skip":
+                return (
+                    f"Status: SKIPPED\nRepository: {cleaned_repo}\n"
+                    f"PR: #{validated_pr}\nReason: {decision.reason}"
+                )
+            return format_error(
+                f"Refused to post review on `{cleaned_repo}` PR #{validated_pr} "
+                f"(reason={decision.reason}).",
+                "Re-run `fetch_pending_review` to inspect the latest PR state.",
+                secrets=minted_tokens,
+            )
+
+        effective_truncated = bool(diff_truncated) or (
+            pr.changed_files_count is not None and pr.changed_files_count >= MAX_COMPARE_FILES_LIMIT
+        )
+        final_result = (
+            ReviewResult(
+                provider=parsed_result.provider,
+                model=parsed_result.model,
+                verdict=parsed_result.verdict,
+                summary=parsed_result.summary,
+                strengths=parsed_result.strengths,
+                findings=parsed_result.findings,
+                diff_truncated=effective_truncated,
+                usage=parsed_result.usage,
+            )
+            if effective_truncated != parsed_result.diff_truncated
+            else parsed_result
+        )
+
+        round_number = next_review_round(comments, trusted_authors=trusted_authors)
+        comment_body = format_review_comment(
+            final_result,
+            head_sha=normalized_sha,
+            round_number=round_number,
+            secrets=minted_tokens,
+        )
+        posted = client.post_pr_comment(
+            token=write_token,
+            owner=owner,
+            repo=repo_name,
+            pull_number=validated_pr,
+            body=comment_body,
+        )
+
+        lines = [
+            "Status: POSTED",
+            f"Repository: {cleaned_repo}",
+            f"PR: #{validated_pr}",
+            f"Round: {round_number}",
+            f"Verdict: {final_result.verdict}",
+            f"Head SHA: {normalized_sha}",
+            f"Comment: {posted.html_url or '(created)'}",
+        ]
+        if posted.author_login and posted.author_login.lower() != bot_login.lower():
+            lines.append(
+                f"Warning: Posted comment author ({posted.author_login}) does not match "
+                f"resolved GitHub App bot_login ({bot_login}); check deduplication config."
+            )
+        return redact_secrets("\n".join(lines), minted_tokens)
+    except GitHubAuthError as exc:
+        return format_error(exc.message, exc.next_step, secrets=minted_tokens)
+    except GitHubAPIError as exc:
+        return format_error(
+            str(exc),
+            "Verify GitHub App `pull_requests: write` permission and PR status, then retry.",
+            secrets=minted_tokens,
+        )

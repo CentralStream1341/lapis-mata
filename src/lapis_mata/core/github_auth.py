@@ -31,6 +31,7 @@ class GitHubAppConfig:
     installation_id: str
     private_key_path: Path
     allowed_repositories: frozenset[str]
+    bot_login: str | None = None
 
 
 def resolve_credentials_dir() -> Path:
@@ -40,7 +41,7 @@ def resolve_credentials_dir() -> Path:
     return Path.home() / ".config" / "lapis-mata"
 
 
-def _ensure_outside_repo(path: Path, repo_root: Path, label: str) -> Path:
+def _resolve_credential_path(path: Path, repo_root: Path | None, label: str) -> Path:
     try:
         resolved = path.resolve(strict=True)
     except OSError as exc:
@@ -50,13 +51,14 @@ def _ensure_outside_repo(path: Path, repo_root: Path, label: str) -> Path:
             "with chmod 600 (mounted read-only in DevContainer).",
         ) from None
 
-    resolved_repo = repo_root.resolve()
-    if resolved.is_relative_to(resolved_repo):
-        raise GitHubAuthError(
-            f"{label} must NOT be stored inside the target Git repository: {resolved}",
-            "Move credentials outside the repository (e.g. ~/.config/lapis-mata/) "
-            "and never commit secrets into the workspace.",
-        )
+    if repo_root is not None:
+        resolved_repo = repo_root.resolve()
+        if resolved.is_relative_to(resolved_repo):
+            raise GitHubAuthError(
+                f"{label} must NOT be stored inside the target Git repository: {resolved}",
+                "Move credentials outside the repository (e.g. ~/.config/lapis-mata/) "
+                "and never commit secrets into the workspace.",
+            )
     return resolved
 
 
@@ -74,16 +76,13 @@ def _ensure_strict_file_permissions(path: Path, label: str) -> None:
         )
 
 
-def load_github_app_config(
-    repo_root: Path,
-    expected_repo_full_name: str,
+def _load_and_validate_config_file(
+    config_path: Path,
     *,
-    credentials_dir: Path | None = None,
+    repo_root: Path | None,
+    expected_repo_full_name: str | None,
 ) -> GitHubAppConfig:
-    """Load and strictly validate GitHub App config and private key location/permissions."""
-    cred_dir = credentials_dir if credentials_dir is not None else resolve_credentials_dir()
-    config_path = cred_dir / APP_CONFIG_FILENAME
-    resolved_config = _ensure_outside_repo(config_path, repo_root, "GitHub App config")
+    resolved_config = _resolve_credential_path(config_path, repo_root, "GitHub App config")
     _ensure_strict_file_permissions(resolved_config, "GitHub App config")
 
     try:
@@ -130,13 +129,24 @@ def load_github_app_config(
     key_candidate = Path(raw_key_path).expanduser()
     if not key_candidate.is_absolute():
         key_candidate = resolved_config.parent / key_candidate
-    resolved_key = _ensure_outside_repo(key_candidate, repo_root, "GitHub App private key")
+    resolved_key = _resolve_credential_path(key_candidate, repo_root, "GitHub App private key")
     _ensure_strict_file_permissions(resolved_key, "GitHub App private key")
 
+    bot_login: str | None = None
+    if "bot_login" in raw_data and raw_data["bot_login"] is not None:
+        raw_bot_login = raw_data["bot_login"]
+        if not isinstance(raw_bot_login, str) or not raw_bot_login.strip():
+            raise GitHubAuthError(
+                f"{resolved_config} `bot_login` must be a non-empty string when specified.",
+                'Set `bot_login` to "<app-slug>[bot]" or omit it for automatic /app resolution.',
+            )
+        bot_login = raw_bot_login.strip()
+
     if not isinstance(raw_allowed, list) or not raw_allowed:
+        target_hint = expected_repo_full_name or "owner/repo"
         raise GitHubAuthError(
             f"{resolved_config} must specify a non-empty `allowed_repositories` allowlist.",
-            f'Add "{expected_repo_full_name}" to `allowed_repositories` in {resolved_config}.',
+            f'Add "{target_hint}" to `allowed_repositories` in {resolved_config}.',
         )
 
     allowed_repos: set[str] = set()
@@ -154,17 +164,49 @@ def load_github_app_config(
             )
         allowed_repos.add(cleaned)
 
-    if expected_repo_full_name.lower() not in {r.lower() for r in allowed_repos}:
-        raise GitHubAuthError(
-            f"Repository `{expected_repo_full_name}` is not authorized in `allowed_repositories`.",
-            f'Verify the target repo or add "{expected_repo_full_name}" to {resolved_config}.',
-        )
+    if expected_repo_full_name is not None:
+        if expected_repo_full_name.lower() not in {r.lower() for r in allowed_repos}:
+            raise GitHubAuthError(
+                f"Repository `{expected_repo_full_name}` is not authorized in "
+                "`allowed_repositories`.",
+                f'Verify the target repo or add "{expected_repo_full_name}" to {resolved_config}.',
+            )
 
     return GitHubAppConfig(
         app_id=app_id,
         installation_id=inst_id,
         private_key_path=resolved_key,
         allowed_repositories=frozenset(allowed_repos),
+        bot_login=bot_login,
+    )
+
+
+def load_github_app_config(
+    repo_root: Path,
+    expected_repo_full_name: str,
+    *,
+    credentials_dir: Path | None = None,
+) -> GitHubAppConfig:
+    """Load and strictly validate GitHub App config and private key location/permissions."""
+    cred_dir = credentials_dir if credentials_dir is not None else resolve_credentials_dir()
+    return _load_and_validate_config_file(
+        cred_dir / APP_CONFIG_FILENAME,
+        repo_root=repo_root,
+        expected_repo_full_name=expected_repo_full_name,
+    )
+
+
+def load_github_app_config_for_review(
+    *,
+    expected_repo_full_name: str | None = None,
+    credentials_dir: Path | None = None,
+) -> GitHubAppConfig:
+    """Load and validate GitHub App config for API-only review queue operations."""
+    cred_dir = credentials_dir if credentials_dir is not None else resolve_credentials_dir()
+    return _load_and_validate_config_file(
+        cred_dir / APP_CONFIG_FILENAME,
+        repo_root=None,
+        expected_repo_full_name=expected_repo_full_name,
     )
 
 
@@ -204,10 +246,20 @@ def mint_installation_token(
     config: GitHubAppConfig,
     repo_name: str,
     api_client: GitHubAPIClient,
+    *,
+    permissions: dict[str, str] | None = None,
 ) -> str:
     """Exchange a short-lived App JWT for a single-repo, minimal-permission installation token."""
     jwt_token, private_key_pem = generate_app_jwt(config)
     try:
+        if permissions is not None:
+            return api_client.create_scoped_installation_token(
+                jwt_token=jwt_token,
+                installation_id=config.installation_id,
+                repo_name=repo_name,
+                permissions=permissions,
+                extra_secrets=[private_key_pem],
+            )
         return api_client.create_installation_token(
             jwt_token=jwt_token,
             installation_id=config.installation_id,
@@ -219,5 +271,33 @@ def mint_installation_token(
         raise GitHubAuthError(
             f"Failed to mint GitHub App installation token: {safe_msg}",
             "Verify GitHub App ID, installation ID, repository installation, "
-            "and Contents/Pull requests write permissions.",
+            "and requested repository permissions.",
         ) from None
+
+
+def resolve_app_bot_login(
+    config: GitHubAppConfig,
+    api_client: GitHubAPIClient,
+) -> str:
+    """Resolve `<app-slug>[bot]` from GET /app and verify optional config `bot_login`."""
+    jwt_token, private_key_pem = generate_app_jwt(config)
+    try:
+        slug = api_client.get_app_slug(
+            jwt_token=jwt_token,
+            extra_secrets=[private_key_pem],
+        )
+    except GitHubAPIError as exc:
+        safe_msg = redact_secrets(str(exc), [jwt_token, private_key_pem])
+        raise GitHubAuthError(
+            f"Failed to resolve GitHub App bot login via /app: {safe_msg}",
+            "Verify GitHub App ID and private key in ~/.config/lapis-mata/.",
+        ) from None
+
+    resolved = f"{slug}[bot]"
+    if config.bot_login is not None and config.bot_login.lower() != resolved.lower():
+        raise GitHubAuthError(
+            f"Configured `bot_login` ({config.bot_login!r}) does not match GitHub App slug "
+            f"({resolved!r}).",
+            f'Update `bot_login` to "{resolved}" or remove it from github-app.json.',
+        )
+    return resolved

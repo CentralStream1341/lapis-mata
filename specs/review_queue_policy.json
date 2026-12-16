@@ -1,0 +1,50 @@
+{
+  "name": "review_queue_eligibility_policy",
+  "description": "プル型 PR 敵対的レビューキューの抽出・投稿直前 TOCTOU 判定仕様（Phase 4 Track A / PR A-1）",
+  "match_policy": "first_match",
+  "variables": {
+    "is_fork": { "type": "bool" },
+    "is_open": { "type": "bool" },
+    "is_draft": { "type": "bool" },
+    "sha_matches_head": { "type": "bool" },
+    "already_reviewed_sha": { "type": "bool" }
+  },
+  "rules": [
+    {
+      "id": "R1_reject_fork",
+      "when": { "is_fork": { "eq": true } },
+      "then": { "action": "reject", "reason": "fork_pr" }
+    },
+    {
+      "id": "R2_reject_closed",
+      "when": { "is_open": { "eq": false } },
+      "then": { "action": "reject", "reason": "pr_not_open" }
+    },
+    {
+      "id": "R3_skip_draft",
+      "when": { "is_draft": { "eq": true } },
+      "then": { "action": "skip", "reason": "draft_pr" }
+    },
+    {
+      "id": "R4_reject_stale_sha",
+      "when": { "sha_matches_head": { "eq": false } },
+      "then": { "action": "reject", "reason": "stale_head_sha" }
+    },
+    {
+      "id": "R5_skip_duplicate_sha",
+      "when": { "already_reviewed_sha": { "eq": true } },
+      "then": { "action": "skip", "reason": "already_reviewed_sha" }
+    },
+    {
+      "id": "R6_allow_review",
+      "when": {
+        "is_fork": { "eq": false },
+        "is_open": { "eq": true },
+        "is_draft": { "eq": false },
+        "sha_matches_head": { "eq": true },
+        "already_reviewed_sha": { "eq": false }
+      },
+      "then": { "action": "allow", "reason": "eligible" }
+    }
+  ]
+}

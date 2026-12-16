@@ -83,6 +83,11 @@ def test_agents_md_defines_phase4_tracks_and_audit_log_contract() -> None:
 
     track_a = _extract_sub_bullet_line(scope_block, "**Track A")
     for token in (
+        "fetch_pending_review",
+        "post_review_result",
+        "LAPIS_MATA_ROLE",
+        "GET /app",
+        "TOCTOU",
         "ReviewProvider",
         "GeminiReviewProvider",
         "GEMINI_API_KEY",
@@ -159,6 +164,7 @@ def test_codeowners_protects_governance_guard_tests() -> None:
         "/AGENTS.md",
         "/tests/test_phase3_templates_and_skill.py",
         "/tests/test_phase4_rubedo_governance.py",
+        "/tests/test_review_queue.py",
     ):
         assert required_path in protected_paths, (
             f".github/CODEOWNERS missing governance protection for: {required_path}"
