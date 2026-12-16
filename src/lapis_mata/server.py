@@ -10,6 +10,8 @@ from lapis_mata.core import (
     DEFAULT_PULL_REVIEWER_MODEL_LABEL,
     DEFAULT_REVIEW_FETCH_DIFF_CHARS,
     DEFAULT_TIMELINE_PER_PAGE,
+    ReviewFindingInput,
+    ReviewVerdict,
     format_error,
     redact_secrets,
 )
@@ -255,18 +257,23 @@ def post_review_result(
     repo: str,
     pr_number: int,
     head_sha: str,
-    review_json: str,
+    verdict: ReviewVerdict,
+    summary: str,
+    strengths: tuple[str, ...] = (),
+    findings: tuple[ReviewFindingInput, ...] = (),
     model_label: str = DEFAULT_PULL_REVIEWER_MODEL_LABEL,
     diff_truncated: bool = False,
 ) -> str:
-    """Validate structured JSON review and append round-numbered PR comment."""
-    # Keep string annotations strictly `str` (not `str | None`) per mcp v2 constraint.
+    """Validate structured review arguments and append round-numbered PR comment."""
     try:
         return post_review_result_core(
             repo=repo,
             pr_number=pr_number,
             head_sha=head_sha,
-            review_json=review_json,
+            verdict=verdict,
+            summary=summary,
+            strengths=strengths,
+            findings=findings,
             model_label=model_label,
             diff_truncated=diff_truncated,
         )

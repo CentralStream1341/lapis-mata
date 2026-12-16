@@ -1,17 +1,25 @@
 from __future__ import annotations
 
-import re
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
-from lapis_mata.core.github_api import GitHubAPIClient, GitHubAPIError, PullRequestDetail
+from lapis_mata.core.github_api import GitHubAPIClient, GitHubAPIError
 from lapis_mata.core.github_auth import (
     GitHubAuthError,
-    load_github_app_config,
-    load_github_app_config_for_review,
     mint_installation_token,
     resolve_app_bot_login,
+)
+from lapis_mata.core.pr_common import (
+    _bound_tagged_section,
+    _fetch_target_pull_request,
+    _load_app_config_for_target,
+    _resolve_workspace_target,
+    _validate_pr_number,
+    _validate_repo_slug,
+)
+from lapis_mata.core.pr_common import (
+    _sanitize_section_text as _sanitize_section_text,
 )
 from lapis_mata.core.redaction import format_error, redact_secrets
 from lapis_mata.core.review_policy import (
@@ -20,21 +28,8 @@ from lapis_mata.core.review_policy import (
 from lapis_mata.core.review_policy import (
     ReviewCommentRecord,
     extract_reviewed_sha,
-    sanitize_untrusted_text,
 )
-from lapis_mata.core.review_queue import (
-    GITHUB_ACTIONS_BOT_LOGIN,
-    _slice_prefix_to_limits,
-    _trim_partial_boundary_tag,
-    _validate_pr_number,
-    _validate_repo_slug,
-)
-from lapis_mata.core.submit import (
-    PROTECTED_BRANCHES,
-    _is_valid_branch_name,
-    _run_git,
-    parse_github_origin_url,
-)
+from lapis_mata.core.review_queue import GITHUB_ACTIONS_BOT_LOGIN
 
 REVIEW_FEEDBACK_PERMISSIONS: dict[str, str] = {"pull_requests": "read"}
 MAX_REVIEW_FEEDBACK_CHARS: int = 12_000
@@ -44,122 +39,10 @@ MAX_HUMAN_COMMENTS_SHOWN: int = 20
 
 
 @dataclass(frozen=True)
-class _WorkspaceTarget:
-    repo_root: Path | None
-    repo_slug: str
-    head_branch: str | None
-
-
-@dataclass(frozen=True)
 class _ReviewRoundEntry:
     round_number: int
     reviewed_sha: str
     record: ReviewCommentRecord
-
-
-def _resolve_workspace_target(
-    *,
-    cwd: str,
-    cleaned_repo: str,
-    validated_pr_number: int,
-) -> tuple[_WorkspaceTarget | None, str | None]:
-    stripped_cwd = cwd.strip()
-    if not stripped_cwd:
-        if not cleaned_repo or validated_pr_number < 1:
-            return None, format_error(
-                "Both `repo` and `pr_number` are required when `cwd` is omitted.",
-                "Pass `cwd` for the local Git workspace or specify both `repo` and `pr_number`.",
-            )
-        return _WorkspaceTarget(repo_root=None, repo_slug=cleaned_repo, head_branch=None), None
-
-    try:
-        candidate = Path(stripped_cwd).expanduser()
-        if not candidate.exists():
-            return None, format_error(
-                f"Directory does not exist: {candidate}",
-                "Pass a valid Git repository directory path for `cwd`.",
-            )
-        if not candidate.is_dir():
-            return None, format_error(
-                f"Path is not a directory: {candidate}",
-                "Pass a directory path rather than a file path for `cwd`.",
-            )
-        resolved_cwd = candidate.resolve()
-    except (ValueError, OSError) as exc:
-        return None, format_error(
-            f"Invalid or inaccessible `cwd` path: {cwd}",
-            "Verify the directory path and permissions, then retry.",
-            detail=str(exc),
-        )
-
-    ok_top, top_out, top_err = _run_git(
-        ["rev-parse", "--show-toplevel"],
-        resolved_cwd,
-        readonly=True,
-    )
-    if not ok_top or not top_out.strip():
-        return None, format_error(
-            f"Target directory is not a Git repository: {resolved_cwd}",
-            "Pass a valid Git workspace path or omit `cwd` with `repo` + `pr_number`.",
-            detail=top_err,
-        )
-    repo_root = Path(top_out.strip()).resolve()
-
-    ok_origin, origin_out, _ = _run_git(
-        ["remote", "get-url", "origin"],
-        repo_root,
-        readonly=True,
-    )
-    parsed_origin = parse_github_origin_url(origin_out) if ok_origin else None
-    origin_slug = f"{parsed_origin[0]}/{parsed_origin[1]}" if parsed_origin is not None else None
-
-    resolved_repo = cleaned_repo or (origin_slug or "")
-    if not resolved_repo:
-        return None, format_error(
-            "Unable to resolve GitHub `owner/repo` from `origin` remote.",
-            "Configure a GitHub `origin` remote or pass `repo='owner/repo'` explicitly.",
-        )
-
-    head_branch: str | None = None
-    if validated_pr_number == 0:
-        if cleaned_repo and (origin_slug is None or cleaned_repo.lower() != origin_slug.lower()):
-            return None, format_error(
-                "`repo` does not match the workspace `origin` remote; cannot infer branch PR.",
-                "Pass `pr_number` explicitly when querying a different repository.",
-            )
-        ok_sym, sym_out, sym_err = _run_git(
-            ["symbolic-ref", "--short", "HEAD"],
-            repo_root,
-            readonly=True,
-        )
-        branch_name = sym_out.strip() if ok_sym else ""
-        if not branch_name:
-            return None, format_error(
-                "Workspace is on a detached or unborn HEAD; cannot infer an open PR.",
-                "Check out a feature branch or pass `pr_number` explicitly.",
-                detail=sym_err,
-            )
-        if not _is_valid_branch_name(branch_name) or branch_name in PROTECTED_BRANCHES:
-            return None, format_error(
-                f"Cannot infer target PR for protected or invalid branch `{branch_name}`.",
-                "Switch to a feature branch or pass `pr_number` explicitly.",
-            )
-        head_branch = branch_name
-
-    return (
-        _WorkspaceTarget(
-            repo_root=repo_root,
-            repo_slug=resolved_repo,
-            head_branch=head_branch,
-        ),
-        None,
-    )
-
-
-def _sanitize_section_text(text: str, *, nonce: str, secret_values: list[str]) -> str:
-    cleaned = sanitize_untrusted_text(text)
-    neutralized = re.sub(re.escape(nonce), "[nonce-redacted]", cleaned, flags=re.IGNORECASE)
-    return redact_secrets(neutralized, secret_values)
 
 
 def _partition_comments(
@@ -252,48 +135,6 @@ def _build_feedback_sections(
         human_section = "\n".join(lines)
 
     return review_section, human_section
-
-
-def _bound_tagged_section(
-    section_text: str,
-    *,
-    tag_name: str,
-    nonce: str,
-    max_chars: int,
-    max_bytes: int,
-) -> tuple[str, bool]:
-    if not section_text:
-        return "", False
-    if max_chars <= 0 or max_bytes <= 0:
-        return "", True
-    if len(section_text) <= max_chars and len(section_text.encode()) <= max_bytes:
-        return section_text, False
-
-    open_tag = f'<{tag_name} nonce="{nonce}">'
-    close_tag = f'</{tag_name} nonce="{nonce}">'
-    trunc_marker = "\n... [truncated]"
-    reserve_chars = len(trunc_marker) + 1 + len(close_tag)
-    reserve_bytes = len(trunc_marker.encode()) + 1 + len(close_tag.encode())
-
-    if (
-        section_text.startswith(f"{open_tag}\n")
-        and max_chars >= len(open_tag) + 1 + reserve_chars
-        and max_bytes >= len(open_tag.encode()) + 1 + reserve_bytes
-    ):
-        prefix = _slice_prefix_to_limits(
-            section_text,
-            max_chars=max_chars - reserve_chars,
-            max_bytes=max_bytes - reserve_bytes,
-        )
-        prefix = _trim_partial_boundary_tag(prefix, all_tag_markers=(open_tag, close_tag))
-        if prefix.startswith(f"{open_tag}\n"):
-            return f"{prefix}{trunc_marker}\n{close_tag}", True
-
-    # Never emit raw sliced untrusted text or unclosed/partial nonce boundary tags.
-    fallback = "... [truncated]"
-    if len(fallback) <= max_chars and len(fallback.encode()) <= max_bytes:
-        return fallback, True
-    return "", True
 
 
 def _format_bounded_feedback_output(
@@ -430,17 +271,7 @@ def fetch_pr_review_feedback(
     owner, repo_name = target.repo_slug.split("/", 1)
 
     try:
-        if target.repo_root is not None:
-            config = load_github_app_config(
-                target.repo_root,
-                target.repo_slug,
-                credentials_dir=credentials_dir,
-            )
-        else:
-            config = load_github_app_config_for_review(
-                expected_repo_full_name=target.repo_slug,
-                credentials_dir=credentials_dir,
-            )
+        config = _load_app_config_for_target(target, credentials_dir=credentials_dir)
 
         bot_login = resolve_app_bot_login(config, client)
         read_token = mint_installation_token(
@@ -451,36 +282,19 @@ def fetch_pr_review_feedback(
         )
         minted_tokens.append(read_token)
 
-        pr: PullRequestDetail
-        if validated_pr > 0:
-            pr = client.get_pull_request(
-                token=read_token,
-                owner=owner,
-                repo=repo_name,
-                pull_number=validated_pr,
+        pr, pr_err = _fetch_target_pull_request(
+            client,
+            token=read_token,
+            target=target,
+            pr_number=validated_pr,
+            minted_tokens=minted_tokens,
+        )
+        if pr is None:
+            return pr_err or format_error(
+                "Failed to resolve target PR.",
+                "Pass `pr_number` explicitly or run from a Git feature branch.",
+                secrets=minted_tokens,
             )
-        else:
-            assert target.head_branch is not None
-            matches = client.find_open_pull_requests_by_head(
-                token=read_token,
-                owner=owner,
-                repo=repo_name,
-                head_branch=target.head_branch,
-            )
-            if not matches:
-                return format_error(
-                    f"No open PR found in `{target.repo_slug}` for branch `{target.head_branch}`.",
-                    "Submit a PR via submit_for_review or pass `pr_number` explicitly.",
-                    secrets=minted_tokens,
-                )
-            if len(matches) > 1:
-                pr_nums = ", ".join(f"#{item.number}" for item in matches)
-                return format_error(
-                    f"Multiple open PRs found for branch `{target.head_branch}`: {pr_nums}.",
-                    "Pass `pr_number` explicitly to select a single PR.",
-                    secrets=minted_tokens,
-                )
-            pr = matches[0]
 
         if pr.is_fork:
             return format_error(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from lapis_mata.core import (
     DEFAULT_REVIEW_FETCH_OUTPUT_BYTES,
     DEFAULT_REVIEW_FETCH_OUTPUT_CHARS,
     MAX_REVIEW_FETCH_DIFF_CHARS,
+    build_structured_review_result,
     extract_reviewed_sha,
     format_review_comment,
     parse_review_response_json,
@@ -152,6 +154,16 @@ def test_reviewer_schema_reference_json_examples_parse_and_format() -> None:
             provider=DEFAULT_PULL_REVIEWER_PROVIDER,
             model=DEFAULT_PULL_REVIEWER_MODEL_LABEL,
         )
+        raw_obj = json.loads(block)
+        structured = build_structured_review_result(
+            provider=DEFAULT_PULL_REVIEWER_PROVIDER,
+            model=DEFAULT_PULL_REVIEWER_MODEL_LABEL,
+            verdict=raw_obj["verdict"],
+            summary=raw_obj["summary"],
+            strengths=raw_obj.get("strengths", []),
+            findings=raw_obj.get("findings", []),
+        )
+        assert structured == result
         seen_verdicts.add(result.verdict)
         comment = format_review_comment(result, head_sha=head_sha, round_number=1)
         assert comment.startswith(f"<!-- lapis-mata-review: sha={head_sha} -->")

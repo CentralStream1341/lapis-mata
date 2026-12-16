@@ -18,7 +18,7 @@ description: LapisMata および許可された GitHub リポジトリ上のオ�
   - `fetch_pending_review`（読み取り専用 API で未レビュー PR ペイロードを取得）
   - `list_pr_timeline`（読み取り専用 `pull_requests: read`・API 専用で PR 本体と信頼済み監査タイムライン一覧をページング取得）
   - `fetch_pr_timeline_entry`（読み取り専用 `pull_requests: read`・API 専用で単一タイムライン項目 `#0` PR 本体 / `1..N` / `-1..-N` を個別取得）
-  - `post_review_result`（構造化 JSON を検証し、TOCTOU 再検証のうえ PR コメントへ投稿）
+  - `post_review_result`（構造化レビュー引数を検証し、TOCTOU 再検証のうえ PR コメントへ投稿）
 - **禁止事項（厳守）**:
   - **ファイル編集・作成の禁止**: `write_file` / `edit_file` 等でワークスペースを変更してはならない
   - **シェルコマンド実行の禁止**: `run_command` および生 `git` / `gh` コマンドを実行してはならない
@@ -59,8 +59,8 @@ description: LapisMata および許可された GitHub リポジトリ上のオ�
   3. **テスト実効性・チート防止**: 偽陽性テスト、既存テスト削除・弱体化、無断の `# noqa` / `# type: ignore` 追加
   4. **アーキテクチャ境界**: `src/lapis_mata/core/` の `mcp` / `server` 非依存、保護対象ファイルの整合性
 
-### Step 3: 厳格 JSON の生成と投稿（`post_review_result`）
-1. [references/review_output_schema.md](references/review_output_schema.md) に従い、厳格 JSON 文字列（`review_json`）を組み立てる。
+### Step 3: 構造化レビュー結果の生成と投稿（`post_review_result`）
+1. [references/review_output_schema.md](references/review_output_schema.md) に従い、構造化引数（`verdict`, `summary`, `strengths`, `findings`）を組み立てる。
    - **`must_fix` が 1 件以上ある場合、`verdict` は必ず `"REQUEST_CHANGES"` にする**。
    - **重大な欠陥がなくマージ可能であれば `"LGTM"`（任意の小改善を `optional` として併記可）**、マージ可否判断を保留して任意指摘のみを残す場合は `"COMMENT"` を使用する。
    - 指摘・総評・強みはすべて**日本語**で記述し、根拠（ファイルパスや条件）を明記する。
@@ -68,14 +68,17 @@ description: LapisMata および許可された GitHub リポジトリ上のオ�
    - `repo`: 出力の `Repository:` 値
    - `pr_number`: 出力の `PR: #...` 番号
    - `head_sha`: 出力の `Head SHA:` 値（40 桁 SHA）
+   - `verdict`: `"LGTM"` | `"REQUEST_CHANGES"` | `"COMMENT"`
+   - `summary`: 日本語の総評（1〜4 文、空文字不可）
+   - `strengths`: 妥当・優れている点の日本語配列（省略可、最大 20 件）
+   - `findings`: 指摘オブジェクト配列（省略可、最大 50 件；`file_path` / `line` 不要時は省略または `""` / `0`）
    - `diff_truncated`: 初回が `true` でも `file_paths` / `diff_offset` ページングにより全変更ファイルを確認できた場合（300 ファイル超過・`patch_omitted`・HTTP 406 等の未確認範囲がない場合）は `False` を指定可。未確認の `partial` / `omitted` / `patch_omitted` 範囲が残る場合は必ず `True` にする
-   - `review_json`: 厳格 JSON 文字列
 
 ### Step 4: 投稿結果・TOCTOU 判定の確認
 - **`Status: POSTED`**: 投稿コメント URL とラウンド番号を確認して完了（同一 SHA への追撃投稿は行わない）。
 - **`Status: SKIPPED`（`already_reviewed_sha` / `draft_pr`）**: 先行投稿済みまたは Draft 化済みのため正常スキップとして報告し、重複投稿しない。
 - **`ERROR:`（`stale_head_sha` / `pr_not_open` / `fork_pr` / バリデーション失敗）**:
-  - JSON 形式不備によるバリデーションエラーのみ `review_json` を修正して再送可。
+  - 引数形式・値域不備によるバリデーションエラーのみ構造化引数を修正して再送可。
   - `stale_head_sha`（レビュー中に新コミットが push された）、`pr_not_open`、`fork_pr` の場合は投稿を中断し、理由を報告して終了する（古い SHA に対する結果を新 SHA へ無理に流用しない）。
 
 ## 4. 定期ポーリング設定
