@@ -168,16 +168,31 @@ def _resolve_active_closing_tags(prefix: str, *, default_closing_tag: str) -> st
         if default_tag_name in _PROMPT_BOUNDARY_TAGS
         else (*_PROMPT_BOUNDARY_TAGS, default_tag_name)
     )
-    open_tags: list[tuple[int, str]] = []
-    for tag_name in tag_names:
-        open_pos = prefix.rfind(f'<{tag_name} nonce="{nonce}">')
-        close_pos = prefix.rfind(f'</{tag_name} nonce="{nonce}">')
-        if open_pos != -1 and open_pos > close_pos:
-            open_tags.append((open_pos, tag_name))
-    if not open_tags:
+    scan_text = prefix
+    if prefix.startswith("=== SYSTEM INSTRUCTIONS FOR REVIEWER ===\n"):
+        payload_marker = "=== REVIEW PAYLOAD ===\n"
+        payload_idx = prefix.find(payload_marker)
+        if payload_idx == -1:
+            return ""
+        scan_text = prefix[payload_idx + len(payload_marker) :]
+
+    open_map = {f'<{t} nonce="{nonce}">': t for t in tag_names}
+    close_map = {f'</{t} nonce="{nonce}">': t for t in tag_names}
+    open_stack: list[str] = []
+    for raw_line in scan_text.split("\n"):
+        stripped = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        opened = open_map.get(stripped)
+        if opened is not None:
+            if opened not in open_stack:
+                open_stack.append(opened)
+            continue
+        closed = close_map.get(stripped)
+        if closed is not None and closed in open_stack:
+            open_stack.remove(closed)
+
+    if not open_stack:
         return ""
-    open_tags.sort(key=lambda item: item[0], reverse=True)
-    return "\n".join(f'</{tag_name} nonce="{nonce}">' for _, tag_name in open_tags)
+    return "\n".join(f'</{tag_name} nonce="{nonce}">' for tag_name in reversed(open_stack))
 
 
 def _format_bounded_pending_output(
@@ -197,11 +212,11 @@ def _format_bounded_pending_output(
     char_budget = max(0, max_chars - len(header_block) - len(footer_block))
     byte_budget: int | None = None
     if max_bytes is not None:
-        fixed_bytes = len(header_block.encode("utf-8")) + len(footer_block.encode("utf-8"))
+        fixed_bytes = len(header_block.encode()) + len(footer_block.encode())
         byte_budget = max(0, max_bytes - fixed_bytes)
 
     fits_chars = len(safe_prompt_body) <= char_budget
-    fits_bytes = byte_budget is None or len(safe_prompt_body.encode("utf-8")) <= byte_budget
+    fits_bytes = byte_budget is None or len(safe_prompt_body.encode()) <= byte_budget
 
     if fits_chars and fits_bytes:
         bounded_prompt = safe_prompt_body
@@ -219,16 +234,20 @@ def _format_bounded_pending_output(
                 for t in tag_names
                 for marker in (f'<{t} nonce="{nonce}">', f'</{t} nonce="{nonce}">')
             )
-            max_close_chars = max(len(f'</{t} nonce="{nonce}">') for t in tag_names)
-            max_close_bytes = max(len(f'</{t} nonce="{nonce}">'.encode()) for t in tag_names)
+            sum_close_chars = sum(len(f'</{t} nonce="{nonce}">') for t in tag_names) + max(
+                0, len(tag_names) - 1
+            )
+            sum_close_bytes = sum(len(f'</{t} nonce="{nonce}">'.encode()) for t in tag_names) + max(
+                0, len(tag_names) - 1
+            )
         else:
             all_tag_markers = (closing_tag,)
-            max_close_chars = len(closing_tag)
-            max_close_bytes = len(closing_tag.encode("utf-8"))
+            sum_close_chars = len(closing_tag)
+            sum_close_bytes = len(closing_tag.encode())
 
         trunc_marker = "\n... [truncated]"
-        reserve_chars = len(trunc_marker) + 1 + max_close_chars
-        reserve_bytes = len(trunc_marker.encode("utf-8")) + 1 + max_close_bytes
+        reserve_chars = len(trunc_marker) + 1 + sum_close_chars
+        reserve_bytes = len(trunc_marker.encode()) + 1 + sum_close_bytes
         if char_budget > reserve_chars and (byte_budget is None or byte_budget > reserve_bytes):
             inner_char_budget = char_budget - reserve_chars
             inner_byte_budget = None if byte_budget is None else byte_budget - reserve_bytes

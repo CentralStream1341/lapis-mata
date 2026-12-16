@@ -24,6 +24,8 @@ from lapis_mata.core import (
     MAX_REVIEW_FETCH_OUTPUT_BYTES,
     REVIEW_READ_PERMISSIONS,
     REVIEW_WRITE_PERMISSIONS,
+    ReviewRequest,
+    build_adversarial_review_prompt,
     evaluate_queue_eligibility,
     extract_reviewed_sha,
     fetch_pending_review,
@@ -1520,6 +1522,8 @@ def test_fetch_pending_review_preserves_balanced_tags_with_huge_non_diff_and_ske
         max_bytes=450,
         closing_tag=diff_close,
     )
+    assert len(cut_in_guidelines) <= 5_000
+    assert len(cut_in_guidelines.encode()) <= 450
     assert f'</REPOSITORY_GUIDELINES nonce="{test_nonce}">' in cut_in_guidelines
     assert diff_close not in cut_in_guidelines
 
@@ -1540,6 +1544,8 @@ def test_fetch_pending_review_preserves_balanced_tags_with_huge_non_diff_and_ske
         max_bytes=550,
         closing_tag=diff_close,
     )
+    assert len(cut_in_metadata) <= 5_000
+    assert len(cut_in_metadata.encode()) <= 550
     assert f'</UNTRUSTED_PR_METADATA nonce="{test_nonce}">' in cut_in_metadata
     assert diff_close not in cut_in_metadata
 
@@ -1552,7 +1558,106 @@ def test_fetch_pending_review_preserves_balanced_tags_with_huge_non_diff_and_ske
         max_bytes=300,
         closing_tag=diff_close,
     )
+    assert len(cut_before_tags) <= 300
+    assert len(cut_before_tags.encode()) <= 300
     assert "</" not in cut_before_tags
+
+    # Realistic prompt_body including system instructions: inline backtick tags must NOT match.
+    built_real = build_adversarial_review_prompt(
+        ReviewRequest(
+            pr_number=1,
+            head_sha=SAMPLE_HEAD_SHA,
+            base_branch="develop",
+            head_branch="feat/x",
+            pr_title="title",
+            pr_body="説" * 400,
+            diff="@@ -0,0 +1,1 @@\n+ok = True\n",
+            agents_md="規" * 400,
+        ),
+        nonce=test_nonce,
+        delivery_mode="mcp_tool",
+    )
+    full_prompt_body = (
+        "=== SYSTEM INSTRUCTIONS FOR REVIEWER ===\n"
+        f"{built_real.system_prompt}\n\n"
+        "=== REVIEW PAYLOAD ===\n"
+        f"{built_real.user_prompt}"
+    )
+
+    payload_marker_pos = full_prompt_body.index("=== REVIEW PAYLOAD ===")
+    sub1_bytes = len(full_prompt_body[: payload_marker_pos - 20].encode()) + 240
+    cut_in_sys = _format_bounded_pending_output(
+        header_lines=["Status: PENDING"],
+        prompt_body=full_prompt_body,
+        footer_line="Next step: retry.",
+        secrets=[],
+        max_chars=50_000,
+        max_bytes=sub1_bytes,
+        closing_tag=diff_close,
+    )
+    assert len(cut_in_sys) <= 50_000
+    assert len(cut_in_sys.encode()) <= sub1_bytes
+    assert "=== REVIEW PAYLOAD ===" not in cut_in_sys
+    assert f'<UNTRUSTED_PR_DIFF nonce="{test_nonce}">' in cut_in_sys
+    for tag in ("REPOSITORY_GUIDELINES", "UNTRUSTED_PR_METADATA", "UNTRUSTED_PR_DIFF"):
+        assert f'</{tag} nonce="{test_nonce}">' not in cut_in_sys
+
+    guideline_cut_pos = (
+        full_prompt_body.index(f'</REPOSITORY_GUIDELINES nonce="{test_nonce}">') - 150
+    )
+    sub2_bytes = len(full_prompt_body[:guideline_cut_pos].encode()) + 240
+    cut_real_guidelines = _format_bounded_pending_output(
+        header_lines=["Status: PENDING"],
+        prompt_body=full_prompt_body,
+        footer_line="Next step: retry.",
+        secrets=[],
+        max_chars=50_000,
+        max_bytes=sub2_bytes,
+        closing_tag=diff_close,
+    )
+    assert len(cut_real_guidelines) <= 50_000
+    assert len(cut_real_guidelines.encode()) <= sub2_bytes
+    assert f'</REPOSITORY_GUIDELINES nonce="{test_nonce}">' in cut_real_guidelines
+    assert f'</UNTRUSTED_PR_METADATA nonce="{test_nonce}">' not in cut_real_guidelines
+    assert diff_close not in cut_real_guidelines
+
+    meta_cut_pos = full_prompt_body.index(f'</UNTRUSTED_PR_METADATA nonce="{test_nonce}">') - 150
+    sub3_bytes = len(full_prompt_body[:meta_cut_pos].encode()) + 240
+    cut_real_metadata = _format_bounded_pending_output(
+        header_lines=["Status: PENDING"],
+        prompt_body=full_prompt_body,
+        footer_line="Next step: retry.",
+        secrets=[],
+        max_chars=50_000,
+        max_bytes=sub3_bytes,
+        closing_tag=diff_close,
+    )
+    assert len(cut_real_metadata) <= 50_000
+    assert len(cut_real_metadata.encode()) <= sub3_bytes
+    assert f'</UNTRUSTED_PR_METADATA nonce="{test_nonce}">' in cut_real_metadata
+    assert diff_close not in cut_real_metadata
+
+    # Multi-open-tag budget: closing all 3 open tags still fits strictly within max_chars/max_bytes.
+    nested_open_body = (
+        f'<REPOSITORY_GUIDELINES nonce="{test_nonce}">\n'
+        f'<UNTRUSTED_PR_METADATA nonce="{test_nonce}">\n'
+        f'<UNTRUSTED_PR_DIFF nonce="{test_nonce}">\n' + ("あ" * 400)
+    )
+    multi_out = _format_bounded_pending_output(
+        header_lines=["Status: PENDING"],
+        prompt_body=nested_open_body,
+        footer_line="Next step: retry.",
+        secrets=[],
+        max_chars=500,
+        max_bytes=500,
+        closing_tag=diff_close,
+    )
+    assert len(multi_out) <= 500
+    assert len(multi_out.encode()) <= 500
+    close_diff_pos = multi_out.index(diff_close)
+    close_meta_pos = multi_out.index(f'</UNTRUSTED_PR_METADATA nonce="{test_nonce}">')
+    close_guide_pos = multi_out.index(f'</REPOSITORY_GUIDELINES nonce="{test_nonce}">')
+    assert close_diff_pos < close_meta_pos < close_guide_pos < multi_out.index("\nNext step:")
 
     # Case C: Skewed JP-first + ASCII-tail diff converges cleanly without hard emergency cut.
     b64_small_agents = base64.b64encode(b"# Base AGENTS\n").decode("ascii")
