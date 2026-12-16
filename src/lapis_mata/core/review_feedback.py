@@ -139,7 +139,7 @@ def _resolve_workspace_target(
             )
         if not _is_valid_branch_name(branch_name) or branch_name in PROTECTED_BRANCHES:
             return None, format_error(
-                f"Cannot infer PR review feedback for protected or invalid branch `{branch_name}`.",
+                f"Cannot infer target PR for protected or invalid branch `{branch_name}`.",
                 "Switch to a feature branch or pass `pr_number` explicitly.",
             )
         head_branch = branch_name
