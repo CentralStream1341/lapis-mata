@@ -53,8 +53,11 @@ DEFAULT_PULL_REVIEWER_PROVIDER: str = "lapis-mata-pull-reviewer"
 DEFAULT_PULL_REVIEWER_MODEL_LABEL: str = "antigravity-reviewer"
 MAX_PAGING_FILE_PATHS: int = 50
 MAX_PAGING_FILE_PATH_CHARS: int = 500
+MAX_PAGING_FILE_PATHS_TOTAL_CHARS: int = 4_000
+MAX_PAGING_FILE_PATHS_TOTAL_BYTES: int = 6_000
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_FORBIDDEN_HEADER_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 QueueEligibilityAction = Literal["allow", "skip", "reject"]
 QueueEligibilityReason = Literal[
@@ -129,6 +132,39 @@ def _validate_pr_number(pr_number: int, *, allow_zero: bool) -> int:
     return pr_number
 
 
+def _sanitize_header_path(path: str) -> str:
+    return _FORBIDDEN_HEADER_CTRL_RE.sub("", sanitize_untrusted_text(path))
+
+
+def _format_bounded_path_list(
+    paths: Sequence[str],
+    *,
+    max_chars: int = 800,
+    max_bytes: int = 1_200,
+) -> str:
+    kept: list[str] = []
+    used_chars = 0
+    used_bytes = 0
+    char_limit = max(1, max_chars - 24)
+    byte_limit = max(1, max_bytes - 24)
+    for idx, raw_path in enumerate(paths):
+        safe = _sanitize_header_path(raw_path)
+        if len(safe) > 200:
+            safe = f"{safe[:197]}..."
+        sep = ", " if idx > 0 else ""
+        addition = f"{sep}{safe}"
+        add_bytes = len(addition.encode("utf-8"))
+        if idx > 0 and (
+            used_chars + len(addition) > char_limit or used_bytes + add_bytes > byte_limit
+        ):
+            remaining = len(paths) - idx
+            return f"{''.join(kept)}, ... (+{remaining} more)"
+        kept.append(addition)
+        used_chars += len(addition)
+        used_bytes += add_bytes
+    return "".join(kept)
+
+
 def _validate_file_paths(file_paths: Sequence[str]) -> tuple[str, ...]:
     if isinstance(file_paths, (str, bytes)) or not isinstance(file_paths, Sequence):
         raise ValueError("`file_paths` must be a sequence of repository-relative file paths.")
@@ -138,10 +174,12 @@ def _validate_file_paths(file_paths: Sequence[str]) -> tuple[str, ...]:
         )
     deduped: list[str] = []
     seen: set[str] = set()
+    total_chars = 0
+    total_bytes = 0
     for idx, raw in enumerate(file_paths):
         if not isinstance(raw, str):
             raise ValueError(f"`file_paths[{idx}]` must be a string.")
-        if "\x00" in raw or "\n" in raw or "\r" in raw:
+        if _FORBIDDEN_HEADER_CTRL_RE.search(raw) or sanitize_untrusted_text(raw) != raw:
             raise ValueError(f"Invalid control character in `file_paths[{idx}]`: {raw!r}")
         cleaned = raw.strip()
         if not cleaned:
@@ -154,6 +192,17 @@ def _validate_file_paths(file_paths: Sequence[str]) -> tuple[str, ...]:
         if cleaned not in seen:
             seen.add(cleaned)
             deduped.append(cleaned)
+            total_chars += len(cleaned)
+            total_bytes += len(cleaned.encode("utf-8"))
+            if (
+                total_chars > MAX_PAGING_FILE_PATHS_TOTAL_CHARS
+                or total_bytes > MAX_PAGING_FILE_PATHS_TOTAL_BYTES
+            ):
+                raise ValueError(
+                    "`file_paths` total size exceeds maximum limit "
+                    f"({MAX_PAGING_FILE_PATHS_TOTAL_CHARS} chars / "
+                    f"{MAX_PAGING_FILE_PATHS_TOTAL_BYTES} bytes)."
+                )
     return tuple(deduped)
 
 
@@ -239,6 +288,7 @@ def _fetch_pending_review_page(
     diff_offset: int,
     max_diff_chars: int,
     minted_tokens: list[str],
+    over_300_files: bool = False,
 ) -> str:
     requested_set = set(file_paths)
     matched_files = [f for f in compare.file_diffs if f.filename in requested_set]
@@ -247,14 +297,16 @@ def _fetch_pending_review_page(
 
     if not matched_files:
         reason_suffix = f" ({compare.truncation_reason})" if compare.truncation_reason else ""
+        safe_paths = _format_bounded_path_list(file_paths)
         return format_error(
             f"None of the requested `file_paths` matched PR #{pr.number} diff "
-            f"({', '.join(file_paths)}){reason_suffix}.",
+            f"({safe_paths}){reason_suffix}.",
             "Verify exact paths from `Changed Files:` in the initial fetch_pending_review output.",
             secrets=minted_tokens,
         )
 
     patch_omitted_any = any(f.patch_omitted for f in matched_files)
+    api_truncated = compare.truncated or patch_omitted_any or over_300_files
     selected_sections = [
         redact_secrets(
             sanitize_untrusted_text(annotate_diff_with_line_numbers(f.diff_section)),
@@ -275,6 +327,7 @@ def _fetch_pending_review_page(
 
     nonce = secrets.token_hex(16)
     output_max_chars, output_max_bytes = _resolve_output_budgets(max_diff_chars)
+    selected_summary = _format_bounded_path_list([f.filename for f in matched_files])
     base_headers = [
         "Status: PENDING_PAGE",
         f"Repository: {repo_slug}",
@@ -283,10 +336,10 @@ def _fetch_pending_review_page(
         f"Base SHA: {pr.base_sha}",
         f"Round: {round_number}",
         f"Bot login: {bot_login}",
-        f"Selected files ({len(matched_files)}): {', '.join(f.filename for f in matched_files)}",
+        f"Selected files ({len(matched_files)}): {selected_summary}",
     ]
     if missing_paths:
-        base_headers.append(f"Missing file_paths: {', '.join(missing_paths)}")
+        base_headers.append(f"Missing file_paths: {_format_bounded_path_list(missing_paths)}")
     base_headers.append(f"Patch omitted by GitHub: {str(patch_omitted_any).lower()}")
 
     security_banner = (
@@ -296,6 +349,24 @@ def _fetch_pending_review_page(
     open_tag = f'<UNTRUSTED_PR_DIFF nonce="{nonce}">'
     close_tag = f'</UNTRUSTED_PR_DIFF nonce="{nonce}">'
 
+    step_more_template = (
+        f"Call `fetch_pending_review` with repo={repo_slug!r}, pr_number={pr.number}, "
+        f"head_sha={pr.head_sha!r}, the same `file_paths`, and diff_offset={total_chars} "
+        "for the remaining diff slice."
+    )
+    step_done_clean = (
+        f"Inspect any other omitted files via `fetch_pending_review` if needed, or call "
+        f"`post_review_result` with repo={repo_slug!r}, pr_number={pr.number}, "
+        f"head_sha={pr.head_sha!r}, diff_truncated=false (only if all changed files were "
+        "reviewed without omitted, partial, or patch_omitted files; otherwise pass "
+        "diff_truncated=true), and strict JSON `review_json`."
+    )
+    step_done_truncated = (
+        f"Inspect any other omitted files via `fetch_pending_review` if needed, then call "
+        f"`post_review_result` with repo={repo_slug!r}, pr_number={pr.number}, "
+        f"head_sha={pr.head_sha!r}, diff_truncated=true, and strict JSON `review_json`."
+    )
+
     max_slice_line = f"Diff slice: {diff_offset}..{total_chars} / {total_chars} chars"
     max_trunc_line = "Page truncated: false"
     max_next_line = f"Next diff_offset: {total_chars}"
@@ -303,24 +374,37 @@ def _fetch_pending_review_page(
         "\n".join([*base_headers, max_slice_line, max_trunc_line, max_next_line]) + "\n\n",
         minted_tokens,
     )
-    max_next_step = (
-        f"Call `fetch_pending_review` with repo={repo_slug!r}, pr_number={pr.number}, "
-        f"head_sha={pr.head_sha!r}, file_paths={list(file_paths)!r}, diff_offset={total_chars} "
-        f"for the next slice, or call `post_review_result` with repo={repo_slug!r}, "
-        f"pr_number={pr.number}, head_sha={pr.head_sha!r}, diff_truncated=true, and `review_json`."
-    )
-    max_footer_text = redact_secrets(f"\n\nNext step: {max_next_step}", minted_tokens)
+    footer_candidates = [
+        redact_secrets(f"\n\nNext step: {candidate}", minted_tokens)
+        for candidate in (step_more_template, step_done_clean, step_done_truncated)
+    ]
+    max_footer_chars = max(len(c) for c in footer_candidates)
+    max_footer_bytes = max(len(c.encode()) for c in footer_candidates)
     fixed_wrapper = f"{security_banner}{open_tag}\n\n{close_tag}"
 
-    overhead_chars = len(max_headers_text) + len(fixed_wrapper) + len(max_footer_text)
-    overhead_bytes = (
-        len(max_headers_text.encode()) + len(fixed_wrapper.encode()) + len(max_footer_text.encode())
-    )
-    avail_chars = max(1, min(max_diff_chars, output_max_chars - overhead_chars))
-    avail_bytes = max(1, output_max_bytes - overhead_bytes)
+    overhead_chars = len(max_headers_text) + len(fixed_wrapper) + max_footer_chars
+    overhead_bytes = len(max_headers_text.encode()) + len(fixed_wrapper.encode()) + max_footer_bytes
+    remaining_chars = output_max_chars - overhead_chars
+    remaining_bytes = output_max_bytes - overhead_bytes
+    if remaining_chars < 1 or remaining_bytes < 4:
+        return format_error(
+            "Remaining output budget is too small to return a diff slice for the requested "
+            "`file_paths`.",
+            "Request fewer `file_paths` per call or increase `max_diff_chars`.",
+            secrets=minted_tokens,
+        )
 
+    avail_chars = min(max_diff_chars, remaining_chars)
+    avail_bytes = remaining_bytes
     remaining = full_selected_diff[diff_offset:]
     chunk = _slice_prefix_to_limits(remaining, max_chars=avail_chars, max_bytes=avail_bytes)
+    if not chunk:
+        return format_error(
+            "Remaining output budget is too small to fit the next character of the diff.",
+            "Request fewer `file_paths` per call or increase `max_diff_chars`.",
+            secrets=minted_tokens,
+        )
+
     has_more = len(chunk) < len(remaining)
     next_offset: int | None
     if has_more:
@@ -336,6 +420,13 @@ def _fetch_pending_review_page(
         end_offset = diff_offset + len(chunk)
         next_offset = None
 
+    if next_offset is not None and next_offset <= diff_offset:
+        return format_error(
+            "Unable to make forward paging progress within the remaining output budget.",
+            "Request fewer `file_paths` per call or increase `max_diff_chars`.",
+            secrets=minted_tokens,
+        )
+
     safe_chunk = re.sub(re.escape(nonce), "[NONCE_REDACTED]", chunk, flags=re.IGNORECASE)
     page_truncated = (next_offset is not None) or patch_omitted_any
 
@@ -346,20 +437,15 @@ def _fetch_pending_review_page(
     ]
     if next_offset is not None:
         actual_headers.append(f"Next diff_offset: {next_offset}")
-
-    if next_offset is not None:
         actual_next_step = (
             f"Call `fetch_pending_review` with repo={repo_slug!r}, pr_number={pr.number}, "
-            f"head_sha={pr.head_sha!r}, file_paths={list(file_paths)!r}, "
-            f"diff_offset={next_offset} for the remaining diff slice."
+            f"head_sha={pr.head_sha!r}, the same `file_paths`, and diff_offset={next_offset} "
+            "for the remaining diff slice."
         )
+    elif api_truncated:
+        actual_next_step = step_done_truncated
     else:
-        actual_next_step = (
-            f"Inspect any other omitted files via `fetch_pending_review` if needed, or call "
-            f"`post_review_result` with repo={repo_slug!r}, pr_number={pr.number}, "
-            f"head_sha={pr.head_sha!r}, diff_truncated=false (if all relevant files reviewed) "
-            "or diff_truncated=true, and strict JSON `review_json`."
-        )
+        actual_next_step = step_done_clean
 
     prompt_body = f"{security_banner}{open_tag}\n{safe_chunk}\n{close_tag}"
     return _format_bounded_pending_output(
@@ -738,6 +824,10 @@ def fetch_pending_review(
             base_sha=selected.pr.base_sha,
             head_sha=selected.pr.head_sha,
         )
+        over_300_files = (
+            selected.pr.changed_files_count is not None
+            and selected.pr.changed_files_count >= MAX_COMPARE_FILES_LIMIT
+        )
         if validated_file_paths:
             return _fetch_pending_review_page(
                 repo_slug=selected.repo_slug,
@@ -749,6 +839,7 @@ def fetch_pending_review(
                 diff_offset=validated_offset,
                 max_diff_chars=max_diff_chars,
                 minted_tokens=minted_tokens,
+                over_300_files=over_300_files,
             )
 
         base_agents_md = client.get_base_file_text(
@@ -785,10 +876,6 @@ def fetch_pending_review(
             request,
             secrets_to_redact=minted_tokens,
             delivery_mode="mcp_tool",
-        )
-        over_300_files = (
-            selected.pr.changed_files_count is not None
-            and selected.pr.changed_files_count >= MAX_COMPARE_FILES_LIMIT
         )
         diff_truncated = compare.truncated or built.diff_truncated or over_300_files
 

@@ -1101,6 +1101,7 @@ def test_mcp_cli_stdio_fetch_pending_review_paging_args(tmp_path: Path) -> None:
         if isinstance(item, dict) and item.get("type") == "text"
     )
     assert text.startswith("ERROR:")
+    assert "github-app.json" in text
     assert "Next step:" in text
 
 

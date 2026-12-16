@@ -11,7 +11,7 @@
 | `head_sha` | `str` | Yes | `fetch_pending_review` の `Head SHA:`（TOCTOU 一致検証に使用） |
 | `review_json` | `str` | Yes | 下表の厳格 JSON オブジェクト文字列 |
 | `model_label` | `str` | No | レビューコメントヘッダに表示するモデル識別子（省略時 `antigravity-reviewer`） |
-| `diff_truncated` | `bool` | No | `fetch_pending_review` の `Diff truncated:` が `true` なら必ず `True` を指定 |
+| `diff_truncated` | `bool` | No | 初回が `true` でも `file_paths` / `diff_offset` ページングで全変更ファイルを確認できた場合（300 ファイル超過・`patch_omitted`・HTTP 406 等の未確認範囲がない場合）は `False` を指定可。未確認の `partial` / `omitted` / `patch_omitted` 範囲が残る場合は必ず `True` を指定 |
 
 ## 2. `review_json` スキーマ
 

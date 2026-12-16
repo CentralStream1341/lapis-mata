@@ -19,7 +19,6 @@ from lapis_mata.core import (
     DEFAULT_REVIEW_FETCH_DIFF_CHARS,
     DEFAULT_REVIEW_FETCH_OUTPUT_BYTES,
     DEFAULT_REVIEW_FETCH_OUTPUT_CHARS,
-    GITHUB_ACTIONS_BOT_LOGIN,
     MAX_OUTPUT_CHARS,
     MAX_PAGING_FILE_PATHS,
     MAX_REVIEW_FETCH_DIFF_CHARS,
@@ -39,8 +38,11 @@ from lapis_mata.core import (
 from lapis_mata.core.github_api import (
     COMMENTS_PER_PAGE,
     MAX_COMPARE_FILES_LIMIT,
+    CompareDiffResult,
+    CompareFileDiff,
     GitHubAPIClient,
     GitHubAPIError,
+    PullRequestDetail,
     _SafeGitHubRedirectHandler,
 )
 from lapis_mata.core.github_auth import (
@@ -49,7 +51,11 @@ from lapis_mata.core.github_auth import (
     mint_installation_token,
     resolve_app_bot_login,
 )
-from lapis_mata.core.review_queue import _format_bounded_pending_output
+from lapis_mata.core.review_queue import (
+    MAX_PAGING_FILE_PATHS_TOTAL_BYTES,
+    _fetch_pending_review_page,
+    _format_bounded_pending_output,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 QUEUE_SPEC_REL_PATH = "specs/review_queue_policy.json"
@@ -1828,14 +1834,22 @@ def test_fetch_pending_review_file_breakdown_and_head_pinned_paging(tmp_path: Pa
     )
     assert page1.startswith("Status: PENDING\n")
     assert "Diff truncated: true\n" in page1
-    assert "assets/logo.png (added, +0/-0," in page1
-    assert "patch_omitted)" in page1
-    assert "src/a_small.py (modified, +1/-1," in page1
-    assert "included)" in page1
-    assert "src/m_medium.py (added, +220/-0," in page1
-    assert "partial)" in page1
-    assert "tests/z_tail_test.py (modified, +2/-1," in page1
-    assert "omitted)" in page1
+    assert re.search(
+        r"(?m)^- assets/logo\.png \(added, \+0/-0, \d+ chars, patch_omitted\)$",
+        page1,
+    )
+    assert re.search(
+        r"(?m)^- src/a_small\.py \(modified, \+1/-1, \d+ chars, included\)$",
+        page1,
+    )
+    assert re.search(
+        r"(?m)^- src/m_medium\.py \(added, \+220/-0, \d+ chars, partial\)$",
+        page1,
+    )
+    assert re.search(
+        r"(?m)^- tests/z_tail_test\.py \(modified, \+2/-1, \d+ chars, omitted\)$",
+        page1,
+    )
     assert "file_paths=[...]" in page1
 
     # 2. Paging continuation by file_paths fetches omitted test file without re-fetching AGENTS.md.
@@ -1872,6 +1886,9 @@ def test_fetch_pending_review_file_breakdown_and_head_pinned_paging(tmp_path: Pa
     assert "L11: +    assert new_val == 2" in cont_out
     assert "L12: +    assert True" in cont_out
     assert not any("/contents/AGENTS.md" in path for _, path, _ in page2_handler.requests)
+    assert "relevant files" not in cont_out
+    assert "diff_truncated=true" in cont_out
+    assert "diff_truncated=false" not in cont_out
     cont_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', cont_out)
     assert cont_nonce is not None
     assert f'</UNTRUSTED_PR_DIFF nonce="{cont_nonce.group(1)}">' in cont_out
@@ -1934,11 +1951,60 @@ def test_fetch_pending_review_file_breakdown_and_head_pinned_paging(tmp_path: Pa
     assert slice2.startswith("Status: PENDING_PAGE\n")
     assert f"Diff slice: {next_offset}.." in slice2
     assert "Page truncated: false\n" in slice2
+    assert "relevant files" not in slice2
+    assert "all changed files" in slice2
     assert "L400: +#" in slice2
     assert "\ufffd" not in slice2
     slice2_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', slice2)
     assert slice2_nonce is not None
     assert f'</UNTRUSTED_PR_DIFF nonce="{slice2_nonce.group(1)}">' in slice2
+
+    def _extract_diff_line_nums(page_text: str) -> list[int]:
+        match = re.search(
+            r'<UNTRUSTED_PR_DIFF nonce="[0-9a-f]+">\n([\s\S]*?)\n'
+            r'</UNTRUSTED_PR_DIFF nonce="[0-9a-f]+">',
+            page_text,
+        )
+        assert match is not None
+        return [int(num) for num in re.findall(r"(?m)^L(\d+): ", match.group(1))]
+
+    slice1_lines = _extract_diff_line_nums(slice1)
+    slice2_lines = _extract_diff_line_nums(slice2)
+    assert slice1_lines and slice2_lines
+    assert slice1_lines == list(range(1, slice1_lines[-1] + 1))
+    assert slice2_lines[0] == slice1_lines[-1] + 1
+    assert slice2_lines == list(range(slice2_lines[0], 401))
+
+    # 3b. Paging a patch_omitted file marks Page truncated: true and forces diff_truncated=true.
+    omitted_client, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            ("GET", compare_path): [_json_bytes({"files": compare_files})],
+        }
+    )
+    omitted_page = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        file_paths=["assets/logo.png"],
+        credentials_dir=cred_dir,
+        api_client=omitted_client,
+    )
+    assert omitted_page.startswith("Status: PENDING_PAGE\n")
+    assert "Patch omitted by GitHub: true\n" in omitted_page
+    assert "Page truncated: true\n" in omitted_page
+    assert "patch omitted by GitHub API" in omitted_page
+    assert "diff_truncated=true" in omitted_page
+    assert "diff_truncated=false" not in omitted_page
 
     # 4. Stale head_sha pinning rejects fail-closed BEFORE calling compare_commits_diff.
     stale_client, stale_handler = _make_offline_client(
@@ -1967,12 +2033,15 @@ def test_fetch_pending_review_file_breakdown_and_head_pinned_paging(tmp_path: Pa
 
 
 def test_fetch_pending_review_paging_validation_and_empty_match_guards(tmp_path: Path) -> None:
-    assert GITHUB_ACTIONS_BOT_LOGIN == "github-actions[bot]"
     cred_dir = _write_review_credentials(
         tmp_path / "creds",
         allowed_repositories=["CentralStream1341/lapis-mata"],
     )
     no_call_client, no_call_handler = _make_offline_client({})
+    jp_path_chunk = ("あ" * 150) + ".py"
+    oversized_jp_paths = [f"{i:02d}_{jp_path_chunk}" for i in range(15)]
+    total_jp_bytes = sum(len(p.encode("utf-8")) for p in oversized_jp_paths)
+    assert total_jp_bytes > MAX_PAGING_FILE_PATHS_TOTAL_BYTES
 
     for bad_res in (
         fetch_pending_review(
@@ -2030,6 +2099,34 @@ def test_fetch_pending_review_paging_validation_and_empty_match_guards(tmp_path:
             pr_number=4,
             head_sha=SAMPLE_HEAD_SHA,
             file_paths=[f"f_{i}.py" for i in range(MAX_PAGING_FILE_PATHS + 1)],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["src/\x1ba.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["src/a\u2028b.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=["src/a\u202eb.py"],
+            api_client=no_call_client,
+        ),
+        fetch_pending_review(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=4,
+            head_sha=SAMPLE_HEAD_SHA,
+            file_paths=oversized_jp_paths,
             api_client=no_call_client,
         ),
     ):
@@ -2093,3 +2190,47 @@ def test_fetch_pending_review_paging_validation_and_empty_match_guards(tmp_path:
     assert oob_err.startswith("ERROR:")
     assert "out of range" in oob_err
     assert read_token not in oob_err
+
+    # Tight budget exceeding output_max_bytes / unable to fit multibyte char fails closed cleanly.
+    tight_pr = PullRequestDetail(
+        number=4,
+        html_url="https://github.com/CentralStream1341/lapis-mata/pull/4#" + ("x" * 44_000),
+        title="t",
+        body="b",
+        state="open",
+        draft=False,
+        head_sha=SAMPLE_HEAD_SHA,
+        base_sha=SAMPLE_BASE_SHA,
+        head_ref="feat/x",
+        base_ref="develop",
+        is_fork=False,
+    )
+    tight_compare = CompareDiffResult(
+        diff="日本語差分",
+        changed_files=("a.py",),
+        truncated=False,
+        file_diffs=(
+            CompareFileDiff(
+                filename="a.py",
+                status="modified",
+                additions=1,
+                deletions=0,
+                diff_section="@@ -0,0 +1,1 @@\n+あいうえお\n",
+            ),
+        ),
+    )
+    tight_err = _fetch_pending_review_page(
+        repo_slug="CentralStream1341/lapis-mata",
+        pr=tight_pr,
+        round_number=1,
+        bot_login="lapis-mata-bot[bot]",
+        compare=tight_compare,
+        file_paths=("a.py",),
+        diff_offset=0,
+        max_diff_chars=1_000,
+        minted_tokens=[read_token],
+    )
+    assert tight_err.startswith("ERROR:")
+    assert "too small" in tight_err
+    assert "Next step:" in tight_err
+    assert read_token not in tight_err
