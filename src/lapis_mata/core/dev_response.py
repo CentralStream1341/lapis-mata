@@ -201,7 +201,15 @@ def post_dev_response(
     try:
         cleaned_repo = _validate_repo_slug(repo, allow_empty=True)
         validated_pr = _validate_pr_number(pr_number, allow_zero=True)
-        expected_sha = normalize_commit_sha(head_sha) if head_sha.strip() else None
+        expected_sha: str | None = None
+        if head_sha.strip():
+            normalized_input_sha = normalize_commit_sha(head_sha)
+            if len(normalized_input_sha) != 40:
+                raise ValueError(
+                    "`head_sha` must be a full 40-character commit SHA when specified "
+                    f"(got {len(normalized_input_sha)} chars)."
+                )
+            expected_sha = normalized_input_sha
         _validate_response_fields(
             summary=summary,
             in_reply_to_round=in_reply_to_round,
@@ -211,7 +219,7 @@ def post_dev_response(
     except ValueError as exc:
         return format_error(
             str(exc),
-            "Pass non-empty `summary`, valid optional `repo` / `pr_number` / `head_sha`, "
+            "Pass non-empty `summary`, valid optional `repo` / `pr_number` / 40-char `head_sha`, "
             "non-negative `in_reply_to_round`, and bounded `addressed_items` / `notes`.",
         )
 

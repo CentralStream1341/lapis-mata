@@ -18,13 +18,16 @@ from lapis_mata.core import (
     MAX_OUTPUT_CHARS,
     ReviewCommentRecord,
     extract_reviewed_sha,
+    fetch_pr_review_feedback,
     format_dev_response_comment,
     format_dev_response_marker,
     has_reviewed_sha,
     post_dev_response,
 )
 from lapis_mata.core.dev_response import (
+    MAX_DEV_RESPONSE_ITEM_CHARS,
     MAX_DEV_RESPONSE_ITEMS,
+    MAX_DEV_RESPONSE_NOTES_CHARS,
     MAX_DEV_RESPONSE_SUMMARY_CHARS,
 )
 from lapis_mata.core.github_api import GitHubAPIClient, _SafeGitHubRedirectHandler
@@ -410,23 +413,62 @@ def test_post_dev_response_recursion_and_input_validation_guards(
             summary="ok",
             addressed_items=["item"] * (MAX_DEV_RESPONSE_ITEMS + 1),
         ),
+        post_dev_response(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=21,
+            summary="ok",
+            addressed_items=[""],
+        ),
+        post_dev_response(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=21,
+            summary="ok",
+            addressed_items=["a" * (MAX_DEV_RESPONSE_ITEM_CHARS + 1)],
+        ),
+        post_dev_response(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=21,
+            summary="ok",
+            addressed_items="raw-str",
+        ),
+        post_dev_response(
+            repo="CentralStream1341/lapis-mata",
+            pr_number=21,
+            summary="ok",
+            notes="n" * (MAX_DEV_RESPONSE_NOTES_CHARS + 1),
+        ),
         post_dev_response(summary="ok"),
     ):
         assert len(bad_res) <= MAX_OUTPUT_CHARS
         assert bad_res.startswith("ERROR:")
         assert "Next step:" in bad_res
 
+    # Short (<40-char) head_sha must fail pre-validation before any token or API request.
+    no_call_client, no_call_handler = _make_client({})
+    short_sha_err = post_dev_response(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=21,
+        head_sha="2222222",
+        summary="ok",
+        api_client=no_call_client,
+    )
+    assert short_sha_err.startswith("ERROR:")
+    assert "40-character" in short_sha_err
+    assert "Next step:" in short_sha_err
+    assert no_call_handler.requests == []
+
     with pytest.raises(ValueError, match="max_chars"):
         format_dev_response_comment(summary="ok", head_sha=SAMPLE_HEAD_SHA, max_chars=10)
 
     assert MAX_DEV_RESPONSE_COMMENT_CHARS == 20_000
 
-    # 3. Protected branch & credentials-inside-repo fail closed
+    # 3. Protected branch (neutral wording) & credentials-inside-repo fail closed
     protected_repo = tmp_path / "protected"
     _init_git_repo(protected_repo, branch="develop")
     branch_err = post_dev_response(cwd=str(protected_repo), summary="ok")
     assert branch_err.startswith("ERROR:")
-    assert "protected or invalid branch" in branch_err
+    assert "Cannot infer target PR for protected or invalid branch" in branch_err
+    assert "PR review feedback" not in branch_err
 
     feature_repo = tmp_path / "feature"
     _init_git_repo(feature_repo, branch="feat/rubedo-dev-response")
@@ -434,3 +476,117 @@ def test_post_dev_response_recursion_and_input_validation_guards(
     cred_err = post_dev_response(cwd=str(feature_repo), summary="ok", credentials_dir=inside_creds)
     assert cred_err.startswith("ERROR:")
     assert "must NOT be stored inside" in cred_err
+
+
+@pytest.mark.parametrize(
+    ("open_prs", "expected_fragment"),
+    [
+        ([], "No open PR found"),
+        ([_pr_json(number=21), _pr_json(number=22)], "#21, #22"),
+    ],
+)
+def test_post_dev_response_cwd_zero_or_multiple_open_prs_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    open_prs: list[dict[str, object]],
+    expected_fragment: str,
+) -> None:
+    monkeypatch.delenv(CHECK_ACTIVE_ENV_VAR, raising=False)
+    cred_dir = _write_creds(tmp_path / "creds")
+    repo_dir = tmp_path / "workspace"
+    _init_git_repo(repo_dir)
+    write_token = "ghs_dev_response_ambiguous_pr_005"
+    client, handler = _make_client(
+        {
+            ("POST", "/app/installations/554433/access_tokens"): [_jb({"token": write_token})],
+            (
+                "GET",
+                "/repos/CentralStream1341/lapis-mata/pulls"
+                "?head=CentralStream1341%3Afeat%2Frubedo-dev-response&state=open&per_page=10",
+            ): [_jb(open_prs)],
+        }
+    )
+
+    err = post_dev_response(
+        cwd=str(repo_dir),
+        summary="ok",
+        credentials_dir=cred_dir,
+        api_client=client,
+    )
+    assert err.startswith("ERROR:")
+    assert expected_fragment in err
+    assert "Next step:" in err
+    assert write_token not in err
+    assert len(handler.requests) == 2
+
+
+def test_post_dev_response_does_not_miscount_in_fetch_pr_review_feedback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(CHECK_ACTIVE_ENV_VAR, raising=False)
+    cred_dir = _write_creds(tmp_path / "creds")
+    write_token = "ghs_dev_response_roundtrip_write_006"
+    read_token = "ghs_dev_response_roundtrip_read_007"
+    posted_bodies: list[str] = []
+
+    write_client, write_handler = _make_client(
+        {
+            ("POST", "/app/installations/554433/access_tokens"): [_jb({"token": write_token})],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/21"): [_jb(_pr_json(number=21))],
+            ("POST", "/repos/CentralStream1341/lapis-mata/issues/21/comments"): [
+                _jb(
+                    {
+                        "html_url": "https://github.com/CentralStream1341/lapis-mata/pull/21#issuecomment-501",
+                        "user": {"login": "lapis-mata-dev-agent[bot]"},
+                    }
+                )
+            ],
+        }
+    )
+    post_res = post_dev_response(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=21,
+        head_sha=SAMPLE_HEAD_SHA,
+        summary="修正意図を PR 監査ログへ記録します。",
+        in_reply_to_round=1,
+        addressed_items=["境界条件を修正"],
+        credentials_dir=cred_dir,
+        api_client=write_client,
+    )
+    assert post_res.startswith("Status: POSTED")
+    posted_payload = json.loads((write_handler.requests[2][2] or b"{}").decode("utf-8"))
+    posted_bodies.append(str(posted_payload["body"]))
+
+    read_client, _ = _make_client(
+        {
+            ("GET", "/app"): [_jb({"slug": "lapis-mata-dev-agent"})],
+            ("POST", "/app/installations/554433/access_tokens"): [_jb({"token": read_token})],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/21"): [_jb(_pr_json(number=21))],
+            (
+                "GET",
+                "/repos/CentralStream1341/lapis-mata/issues/21/comments?per_page=100&page=1",
+            ): [
+                _jb(
+                    [
+                        {
+                            "body": posted_bodies[0],
+                            "user": {"login": "lapis-mata-dev-agent[bot]"},
+                            "author_association": "NONE",
+                            "created_at": "2026-12-16T15:05:00Z",
+                        }
+                    ]
+                )
+            ],
+        }
+    )
+    feedback = fetch_pr_review_feedback(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=21,
+        credentials_dir=cred_dir,
+        api_client=read_client,
+    )
+    assert feedback.startswith("Status: NO_REVIEWS")
+    assert "Review rounds: 0 (showing 0)" in feedback
+    assert "Trusted human comments: 0 (showing 0, included=true)" in feedback
+    assert "Filtered untrusted comments: 0" in feedback
