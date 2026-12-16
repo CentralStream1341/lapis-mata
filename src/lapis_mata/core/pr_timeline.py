@@ -10,31 +10,29 @@ from typing import Literal
 from lapis_mata.core.github_api import GitHubAPIClient, GitHubAPIError, PullRequestDetail
 from lapis_mata.core.github_auth import (
     GitHubAuthError,
-    load_github_app_config,
-    load_github_app_config_for_review,
     mint_installation_token,
     resolve_app_bot_login,
 )
-from lapis_mata.core.redaction import format_error, redact_secrets
-from lapis_mata.core.review_feedback import (
+from lapis_mata.core.pr_common import (
+    _FORBIDDEN_HEADER_CTRL_RE,
     _bound_tagged_section,
+    _fetch_target_pull_request,
+    _load_app_config_for_target,
     _resolve_workspace_target,
+    _sanitize_header_value,
     _sanitize_section_text,
+    _validate_pr_number,
+    _validate_repo_slug,
     _WorkspaceTarget,
 )
+from lapis_mata.core.redaction import format_error, redact_secrets
 from lapis_mata.core.review_policy import (
     TRUSTED_HUMAN_ASSOCIATIONS,
     ReviewCommentRecord,
     extract_dev_response_sha,
     extract_reviewed_sha,
-    sanitize_untrusted_text,
 )
-from lapis_mata.core.review_queue import (
-    _FORBIDDEN_HEADER_CTRL_RE,
-    GITHUB_ACTIONS_BOT_LOGIN,
-    _validate_pr_number,
-    _validate_repo_slug,
-)
+from lapis_mata.core.review_queue import GITHUB_ACTIONS_BOT_LOGIN
 
 TIMELINE_READ_PERMISSIONS: dict[str, str] = {"pull_requests": "read"}
 DEFAULT_TIMELINE_PER_PAGE: int = 20
@@ -78,11 +76,6 @@ class _LoadedTimeline:
     comment_entries: list[TimelineEntry]
     untrusted_filtered_count: int
     minted_tokens: list[str]
-
-
-def _sanitize_header_value(value: str, *, fallback: str = "") -> str:
-    cleaned = _FORBIDDEN_HEADER_CTRL_RE.sub("", sanitize_untrusted_text(value)).strip()
-    return cleaned or fallback
 
 
 def _build_timeline(
@@ -344,18 +337,7 @@ def _load_pr_and_timeline(
     owner, repo_name = target.repo_slug.split("/", 1)
 
     try:
-        if target.repo_root is not None:
-            config = load_github_app_config(
-                target.repo_root,
-                target.repo_slug,
-                credentials_dir=credentials_dir,
-            )
-        else:
-            config = load_github_app_config_for_review(
-                expected_repo_full_name=target.repo_slug,
-                credentials_dir=credentials_dir,
-            )
-
+        config = _load_app_config_for_target(target, credentials_dir=credentials_dir)
         bot_login = resolve_app_bot_login(config, client)
         read_token = mint_installation_token(
             config,
@@ -365,36 +347,15 @@ def _load_pr_and_timeline(
         )
         minted_tokens.append(read_token)
 
-        pr: PullRequestDetail
-        if validated_pr > 0:
-            pr = client.get_pull_request(
-                token=read_token,
-                owner=owner,
-                repo=repo_name,
-                pull_number=validated_pr,
-            )
-        else:
-            assert target.head_branch is not None
-            matches = client.find_open_pull_requests_by_head(
-                token=read_token,
-                owner=owner,
-                repo=repo_name,
-                head_branch=target.head_branch,
-            )
-            if not matches:
-                return None, format_error(
-                    f"No open PR found in `{target.repo_slug}` for branch `{target.head_branch}`.",
-                    "Submit a PR via submit_for_review or pass `pr_number` explicitly.",
-                    secrets=minted_tokens,
-                )
-            if len(matches) > 1:
-                pr_nums = ", ".join(f"#{item.number}" for item in matches)
-                return None, format_error(
-                    f"Multiple open PRs found for branch `{target.head_branch}`: {pr_nums}.",
-                    "Pass `pr_number` explicitly to select a single PR.",
-                    secrets=minted_tokens,
-                )
-            pr = matches[0]
+        pr, pr_err = _fetch_target_pull_request(
+            client,
+            token=read_token,
+            target=target,
+            pr_number=validated_pr,
+            minted_tokens=minted_tokens,
+        )
+        if pr is None:
+            return None, pr_err
 
         if pr.is_fork:
             return None, format_error(

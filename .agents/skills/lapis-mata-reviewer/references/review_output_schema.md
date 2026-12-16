@@ -1,6 +1,6 @@
 # `post_review_result` 出力スキーマ定義
 
-本ドキュメントは [SKILL.md](../SKILL.md) で使用する `post_review_result` ツールの引数および `review_json` スキーマを定義する。サーバー側の `parse_review_response_json` および `format_review_comment` が以下の契約を強制する。
+本ドキュメントは [SKILL.md](../SKILL.md) で使用する `post_review_result` ツールの構造化引数を定義する。サーバー側の `build_structured_review_result`（およびオプションの GitHub Actions 経路では `parse_review_response_json`）と `format_review_comment` が以下の契約を強制する。
 
 ## 1. `post_review_result` 引数
 
@@ -9,13 +9,15 @@
 | `repo` | `str` | Yes | `fetch_pending_review` の `Repository:`（例: `"CentralStream1341/lapis-mata"`） |
 | `pr_number` | `int` | Yes | `fetch_pending_review` の PR 番号（1 以上） |
 | `head_sha` | `str` | Yes | `fetch_pending_review` の `Head SHA:`（TOCTOU 一致検証に使用） |
-| `review_json` | `str` | Yes | 下表の厳格 JSON オブジェクト文字列 |
+| `verdict` | `str` | Yes | `"LGTM"` \| `"REQUEST_CHANGES"` \| `"COMMENT"` |
+| `summary` | `str` | Yes | 日本語の総評（1〜4 文、空文字不可・最大 4,000 文字） |
+| `strengths` | `list[str]` | No | 妥当・優れている点の日本語配列（最大 20 件、各最大 1,000 文字） |
+| `findings` | `list[ReviewFindingInput]` | No | 指摘オブジェクト配列（最大 50 件、仕様は下節参照） |
 | `model_label` | `str` | No | レビューコメントヘッダに表示するモデル識別子（省略時 `antigravity-reviewer`） |
 | `diff_truncated` | `bool` | No | 初回が `true` でも `file_paths` / `diff_offset` ページングで全変更ファイルを確認できた場合（300 ファイル超過・`patch_omitted`・HTTP 406 等の未確認範囲がない場合）は `False` を指定可。未確認の `partial` / `omitted` / `patch_omitted` 範囲が残る場合は必ず `True` を指定 |
 
-## 2. `review_json` スキーマ
+## 2. `findings` 各要素と値域ルール
 
-- トップレベルは JSON オブジェクトでなければならない（Markdown 見出し等の前置きを混ぜないこと）。
 - `verdict`: `"LGTM"` | `"REQUEST_CHANGES"` | `"COMMENT"` のいずれか。
   - **`findings` に `"severity": "must_fix"` が 1 件以上含まれる場合、必ず `"REQUEST_CHANGES"` を指定する**（`"LGTM"` や `"COMMENT"` を指定してもサーバー側 `ReviewResult` で強制降格される）。
 - `summary`: 日本語の総評（1〜4 文、空文字不可）。
@@ -25,10 +27,10 @@
   - `title`（必須）: 指摘タイトル（日本語、空文字不可）
   - `rationale`（必須）: 根拠・設計リスク・再現条件（日本語、空文字不可）
   - `suggestion`（必須）: 具体的な修正案または確認質問（日本語、空文字不可）
-  - `file_path`（任意）: 対象ファイルパス文字列または `null`
-  - `line`（任意）: `<UNTRUSTED_PR_DIFF>` 内の `L<行番号>:` が示す PR head 側の 1 以上の行番号整数、または `null`（削除行 `L-:` のみ・ファイル全体指摘の場合）
+  - `file_path`（任意）: 対象ファイルパス文字列（該当しない場合は省略または `""`）
+  - `line`（任意）: `<UNTRUSTED_PR_DIFF>` 内の `L<行番号>:` が示す PR head 側の 1 以上の行番号整数、または該当なし（削除行 `L-:` のみ・ファイル全体指摘）の場合は省略または `0`
 
-## 3. 有効な JSON 例
+## 3. 構造化引数ペイロード例
 
 ### 例 A: `REQUEST_CHANGES`（`must_fix` ＋ `optional` を含む場合）
 
@@ -55,7 +57,7 @@
       "rationale": "compare API 単体のテストは存在しますが、fetch_pending_review 経由で 406 発生時の全体出力を確認すると回帰検知力が上がります。",
       "suggestion": "tests/test_review_queue.py に HTTP 406 時の結合テストを 1 ケース追加してください。",
       "file_path": "tests/test_review_queue.py",
-      "line": null
+      "line": 0
     }
   ]
 }

@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import os
 import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -22,11 +21,21 @@ from lapis_mata.core.github_auth import (
     mint_installation_token,
     resolve_app_bot_login,
 )
+from lapis_mata.core.pr_common import (
+    _FORBIDDEN_HEADER_CTRL_RE,
+    _check_not_in_verification_check,
+    _slice_prefix_to_limits,
+    _trim_partial_boundary_tag,
+    _validate_pr_number,
+    _validate_repo_slug,
+)
 from lapis_mata.core.redaction import format_error, redact_secrets, truncate_output
 from lapis_mata.core.review_policy import (
     ReviewCommentRecord,
+    ReviewFindingInput,
     ReviewRequest,
     ReviewResult,
+    build_structured_review_result,
     format_review_comment,
     has_reviewed_sha,
     next_review_round,
@@ -39,7 +48,6 @@ from lapis_mata.core.review_prompt import (
     annotate_diff_with_line_numbers,
     build_adversarial_review_prompt,
 )
-from lapis_mata.core.review_provider import ReviewProviderError, parse_review_response_json
 
 DEFAULT_REVIEW_FETCH_DIFF_CHARS: int = 30_000
 MAX_REVIEW_FETCH_DIFF_CHARS: int = 60_000
@@ -57,9 +65,6 @@ MAX_PAGING_FILE_PATHS: int = 50
 MAX_PAGING_FILE_PATH_CHARS: int = 500
 MAX_PAGING_FILE_PATHS_TOTAL_CHARS: int = 4_000
 MAX_PAGING_FILE_PATHS_TOTAL_BYTES: int = 6_000
-
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_FORBIDDEN_HEADER_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 QueueEligibilityAction = Literal["allow", "skip", "reject"]
 QueueEligibilityReason = Literal[
@@ -111,28 +116,6 @@ def evaluate_queue_eligibility(
     if already_reviewed_sha:
         return QueueEligibilityDecision(action="skip", reason="already_reviewed_sha")
     return QueueEligibilityDecision(action="allow", reason="eligible")
-
-
-def _validate_repo_slug(repo: str, *, allow_empty: bool) -> str:
-    cleaned = repo.strip()
-    if not cleaned:
-        if allow_empty:
-            return ""
-        raise ValueError("`repo` must be a non-empty 'owner/repo' slug.")
-    if not _REPO_SLUG_RE.match(cleaned):
-        raise ValueError(f"`repo` must be an 'owner/repo' slug (got {repo!r}).")
-    return cleaned
-
-
-def _validate_pr_number(pr_number: int, *, allow_zero: bool) -> int:
-    if isinstance(pr_number, bool) or not isinstance(pr_number, int):
-        raise ValueError("`pr_number` must be an integer.")
-    if allow_zero:
-        if pr_number < 0:
-            raise ValueError("`pr_number` must be >= 0.")
-    elif pr_number < 1:
-        raise ValueError("`pr_number` must be >= 1.")
-    return pr_number
 
 
 def _sanitize_header_path(path: str) -> str:
@@ -362,12 +345,14 @@ def _fetch_pending_review_page(
         f"`post_review_result` with repo={repo_slug!r}, pr_number={pr.number}, "
         f"head_sha={pr.head_sha!r}, diff_truncated=false (only if all changed files were "
         "reviewed without omitted, partial, or patch_omitted files; otherwise pass "
-        "diff_truncated=true), and strict JSON `review_json`."
+        "diff_truncated=true), and structured review arguments (`verdict`, `summary`, "
+        "`strengths`, `findings`)."
     )
     step_done_truncated = (
         f"Inspect any other omitted files via `fetch_pending_review` if needed, then call "
         f"`post_review_result` with repo={repo_slug!r}, pr_number={pr.number}, "
-        f"head_sha={pr.head_sha!r}, diff_truncated=true, and strict JSON `review_json`."
+        f"head_sha={pr.head_sha!r}, diff_truncated=true, and structured review arguments "
+        "(`verdict`, `summary`, `strengths`, `findings`)."
     )
 
     max_slice_line = f"Diff slice: {diff_offset}..{total_chars} / {total_chars} chars"
@@ -469,34 +454,12 @@ def _resolve_output_budgets(max_diff_chars: int) -> tuple[int, int]:
     return max_diff_chars + overhead_chars, MAX_REVIEW_FETCH_OUTPUT_BYTES
 
 
-def _slice_prefix_to_limits(text: str, *, max_chars: int, max_bytes: int | None) -> str:
-    if max_chars <= 0 or (max_bytes is not None and max_bytes <= 0) or not text:
-        return ""
-    candidate = text[:max_chars] if len(text) > max_chars else text
-    if max_bytes is None:
-        return candidate
-    encoded = candidate.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return candidate
-    return encoded[:max_bytes].decode("utf-8", errors="ignore")
-
-
 _NONCE_CLOSING_TAG_RE = re.compile(r'^</([A-Z0-9_]+) nonce="([0-9a-fA-F]{16,64})">$')
 _PROMPT_BOUNDARY_TAGS: tuple[str, ...] = (
     "REPOSITORY_GUIDELINES",
     "UNTRUSTED_PR_METADATA",
     "UNTRUSTED_PR_DIFF",
 )
-
-
-def _trim_partial_boundary_tag(prefix: str, *, all_tag_markers: tuple[str, ...]) -> str:
-    last_nl = prefix.rfind("\n")
-    tail_line = prefix[last_nl + 1 :]
-    if tail_line.startswith("<") and any(
-        marker.startswith(tail_line) for marker in all_tag_markers
-    ):
-        return prefix[: max(0, last_nl)]
-    return prefix
 
 
 def _resolve_active_closing_tags(prefix: str, *, default_closing_tag: str) -> str:
@@ -907,7 +870,8 @@ def fetch_pending_review(
                 f"guidelines without editing files or running shell commands, then call "
                 f"`post_review_result` with repo={selected.repo_slug!r}, "
                 f"pr_number={selected.pr.number}, head_sha={selected.pr.head_sha!r}, "
-                f"diff_truncated={str(truncated_flag).lower()}, and strict JSON `review_json`."
+                f"diff_truncated={str(truncated_flag).lower()}, and structured review arguments "
+                "(`verdict`, `summary`, `strengths`, `findings`)."
             )
 
         def _build_prompt_body(built_prompt: BuiltReviewPrompt) -> str:
@@ -1063,19 +1027,24 @@ def post_review_result(
     repo: str,
     pr_number: int,
     head_sha: str,
-    review_json: str,
+    verdict: str,
+    summary: str,
+    strengths: Sequence[str] = (),
+    findings: Sequence[ReviewFindingInput | Mapping[str, object]] = (),
     model_label: str = DEFAULT_PULL_REVIEWER_MODEL_LABEL,
     diff_truncated: bool = False,
     credentials_dir: Path | None = None,
     api_client: GitHubAPIClient | None = None,
 ) -> str:
-    """Validate structured JSON review and append round-numbered comment after TOCTOU checks."""
-    if os.environ.get("LAPIS_MATA_CHECK_ACTIVE") == "1":
-        return format_error(
-            "Refusing to run `post_review_result` inside an active verification check "
-            "(`LAPIS_MATA_CHECK_ACTIVE=1`).",
-            "Call `post_review_result` only from an interactive or scheduled reviewer session.",
-        )
+    """Validate structured review args and append round-numbered comment after TOCTOU checks."""
+    recursion_err = _check_not_in_verification_check(
+        "post_review_result",
+        caller_hint=(
+            "Call `post_review_result` only from an interactive or scheduled reviewer session."
+        ),
+    )
+    if recursion_err is not None:
+        return recursion_err
 
     try:
         cleaned_repo = _validate_repo_slug(repo, allow_empty=False)
@@ -1087,17 +1056,21 @@ def post_review_result(
         ).strip()
         if not clean_model_label:
             raise ValueError("`model_label` must be a non-empty string.")
-        parsed_result = parse_review_response_json(
-            review_json,
+        parsed_result = build_structured_review_result(
             provider=DEFAULT_PULL_REVIEWER_PROVIDER,
             model=clean_model_label,
+            verdict=verdict,
+            summary=summary,
+            strengths=strengths,
+            findings=findings,
             diff_truncated=bool(diff_truncated),
         )
-    except (ValueError, ReviewProviderError) as exc:
+    except ValueError as exc:
         return format_error(
             str(exc),
             "Pass valid `repo`, positive `pr_number`, 7..40-char `head_sha`, non-empty "
-            "`model_label`, and schema-compliant JSON `review_json`.",
+            "`model_label`, and schema-compliant structured review arguments (`verdict`, "
+            "`summary`, `strengths`, `findings`).",
         )
 
     minted_tokens: list[str] = []

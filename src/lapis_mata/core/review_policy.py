@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +25,12 @@ MAX_PR_COMMENT_CHARS: int = 60_000
 MARKER_PREFIX: str = "<!-- lapis-mata-review: sha="
 MARKER_SUFFIX: str = " -->"
 TRUSTED_HUMAN_ASSOCIATIONS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+MAX_REVIEW_SUMMARY_CHARS: int = 4_000
+MAX_REVIEW_STRENGTHS_COUNT: int = 20
+MAX_REVIEW_STRENGTH_CHARS: int = 1_000
+MAX_REVIEW_FINDINGS_COUNT: int = 50
+MAX_REVIEW_FINDING_TEXT_CHARS: int = 2_000
+MAX_REVIEW_FINDING_PATH_CHARS: int = 500
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _SHA_MARKER_LINE_RE = re.compile(r"^<!-- lapis-mata-review: sha=([0-9a-fA-F]{7,40}) -->$")
@@ -39,6 +45,18 @@ _VERDICT_LABELS: dict[ReviewVerdict, str] = {
     "REQUEST_CHANGES": "要修正（要検討あり）",
     "COMMENT": "コメント（任意のみ）",
 }
+_VERDICT_LOOKUP: dict[str, ReviewVerdict] = {
+    "LGTM": "LGTM",
+    "REQUEST_CHANGES": "REQUEST_CHANGES",
+    "COMMENT": "COMMENT",
+}
+_SEVERITY_LOOKUP: dict[str, FindingSeverity] = {
+    "must_fix": "must_fix",
+    "optional": "optional",
+}
+_ALLOWED_FINDING_KEYS: frozenset[str] = frozenset(
+    {"severity", "title", "rationale", "suggestion", "file_path", "line"}
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +99,18 @@ class ReviewFinding:
     suggestion: str
     file_path: str | None = None
     line: int | None = None
+
+
+@dataclass(frozen=True)
+class ReviewFindingInput:
+    """Structured finding input for MCP `post_review_result`."""
+
+    severity: FindingSeverity
+    title: str
+    rationale: str
+    suggestion: str
+    file_path: str = ""
+    line: int = 0
 
 
 @dataclass(frozen=True)
@@ -143,6 +173,162 @@ class ReviewResult:
     @property
     def optional_findings(self) -> tuple[ReviewFinding, ...]:
         return tuple(f for f in self.findings if f.severity == "optional")
+
+
+def _parse_structured_finding(
+    item: ReviewFindingInput | Mapping[str, object],
+    *,
+    index: int,
+) -> ReviewFinding:
+    if isinstance(item, ReviewFindingInput):
+        raw_sev: object = item.severity
+        raw_title: object = item.title
+        raw_rationale: object = item.rationale
+        raw_suggestion: object = item.suggestion
+        raw_file_path: object = item.file_path
+        raw_line: object = item.line
+    elif isinstance(item, Mapping):
+        unknown_keys = sorted(set(item.keys()) - _ALLOWED_FINDING_KEYS)
+        if unknown_keys:
+            raise ValueError(f"Finding #{index} contains unsupported keys: {unknown_keys}")
+        raw_sev = item.get("severity")
+        raw_title = item.get("title")
+        raw_rationale = item.get("rationale")
+        raw_suggestion = item.get("suggestion")
+        raw_file_path = item.get("file_path")
+        raw_line = item.get("line")
+    else:
+        raise ValueError(f"Finding #{index} must be a ReviewFindingInput or mapping object.")
+
+    if not isinstance(raw_sev, str):
+        raise ValueError(f"Finding #{index} missing string `severity`.")
+    severity = _SEVERITY_LOOKUP.get(raw_sev.strip().lower())
+    if severity is None:
+        safe_sev = truncate_output(
+            redact_secrets(sanitize_untrusted_text(repr(raw_sev))),
+            max_chars=200,
+        )
+        raise ValueError(f"Finding #{index} returned unsupported `severity`: {safe_sev}")
+
+    clean_fields: list[str] = []
+    for field_name, raw_val in (
+        ("title", raw_title),
+        ("rationale", raw_rationale),
+        ("suggestion", raw_suggestion),
+    ):
+        if not isinstance(raw_val, str):
+            raise ValueError(f"Finding #{index} missing non-empty `{field_name}`.")
+        cleaned = sanitize_untrusted_text(raw_val).strip()
+        if not cleaned:
+            raise ValueError(f"Finding #{index} missing non-empty `{field_name}`.")
+        if len(cleaned) > MAX_REVIEW_FINDING_TEXT_CHARS:
+            raise ValueError(
+                f"Finding #{index} `{field_name}` exceeds maximum length "
+                f"({len(cleaned)} > {MAX_REVIEW_FINDING_TEXT_CHARS} chars)."
+            )
+        clean_fields.append(cleaned)
+
+    file_path: str | None = None
+    if raw_file_path is not None:
+        if not isinstance(raw_file_path, str):
+            raise ValueError(f"Finding #{index} `file_path` must be a string or null.")
+        cleaned_path = sanitize_untrusted_text(raw_file_path).strip()
+        if len(cleaned_path) > MAX_REVIEW_FINDING_PATH_CHARS:
+            raise ValueError(
+                f"Finding #{index} `file_path` exceeds maximum length "
+                f"({len(cleaned_path)} > {MAX_REVIEW_FINDING_PATH_CHARS} chars)."
+            )
+        file_path = cleaned_path or None
+
+    line: int | None = None
+    if raw_line is not None:
+        if isinstance(raw_line, bool) or not isinstance(raw_line, int):
+            raise ValueError(f"Finding #{index} `line` must be an integer or null.")
+        if raw_line < 0:
+            raise ValueError(f"Finding #{index} `line` must be >= 0 (got {raw_line}).")
+        line = raw_line if raw_line >= 1 else None
+
+    return ReviewFinding(
+        severity=severity,
+        title=clean_fields[0],
+        rationale=clean_fields[1],
+        suggestion=clean_fields[2],
+        file_path=file_path,
+        line=line,
+    )
+
+
+def build_structured_review_result(
+    *,
+    provider: str,
+    model: str,
+    verdict: str,
+    summary: str,
+    strengths: Sequence[str] = (),
+    findings: Sequence[ReviewFindingInput | Mapping[str, object]] = (),
+    diff_truncated: bool = False,
+) -> ReviewResult:
+    """Strictly validate top-level structured review inputs and construct a ReviewResult."""
+    if not isinstance(verdict, str):
+        raise ValueError("`verdict` must be a string.")
+    resolved_verdict = _VERDICT_LOOKUP.get(verdict.strip().upper())
+    if resolved_verdict is None:
+        safe_verdict = truncate_output(
+            redact_secrets(sanitize_untrusted_text(repr(verdict))),
+            max_chars=200,
+        )
+        raise ValueError(f"Unsupported `verdict`: {safe_verdict}")
+
+    if not isinstance(summary, str):
+        raise ValueError("`summary` must be a non-empty string.")
+    clean_summary = sanitize_untrusted_text(summary).strip()
+    if not clean_summary:
+        raise ValueError("`summary` must be a non-empty string.")
+    if len(clean_summary) > MAX_REVIEW_SUMMARY_CHARS:
+        raise ValueError(
+            f"`summary` exceeds maximum length ({len(clean_summary)} > "
+            f"{MAX_REVIEW_SUMMARY_CHARS} chars)."
+        )
+
+    if isinstance(strengths, (str, bytes)) or not isinstance(strengths, Sequence):
+        raise ValueError("`strengths` must be a sequence of strings.")
+    if len(strengths) > MAX_REVIEW_STRENGTHS_COUNT:
+        raise ValueError(
+            f"`strengths` exceeds maximum count ({len(strengths)} > {MAX_REVIEW_STRENGTHS_COUNT})."
+        )
+    cleaned_strengths: list[str] = []
+    for idx, raw_strength in enumerate(strengths, start=1):
+        if not isinstance(raw_strength, str):
+            raise ValueError(f"`strengths[{idx}]` must be a non-empty string.")
+        cleaned = sanitize_untrusted_text(raw_strength).strip()
+        if not cleaned:
+            raise ValueError(f"`strengths[{idx}]` must not be empty.")
+        if len(cleaned) > MAX_REVIEW_STRENGTH_CHARS:
+            raise ValueError(
+                f"`strengths[{idx}]` exceeds maximum length ({len(cleaned)} > "
+                f"{MAX_REVIEW_STRENGTH_CHARS} chars)."
+            )
+        cleaned_strengths.append(cleaned)
+
+    if isinstance(findings, (str, bytes)) or not isinstance(findings, Sequence):
+        raise ValueError("`findings` must be a sequence of finding objects.")
+    if len(findings) > MAX_REVIEW_FINDINGS_COUNT:
+        raise ValueError(
+            f"`findings` exceeds maximum count ({len(findings)} > {MAX_REVIEW_FINDINGS_COUNT})."
+        )
+    cleaned_findings = [
+        _parse_structured_finding(entry, index=idx) for idx, entry in enumerate(findings, start=1)
+    ]
+
+    return ReviewResult(
+        provider=provider,
+        model=model,
+        verdict=resolved_verdict,
+        summary=clean_summary,
+        strengths=tuple(cleaned_strengths),
+        findings=tuple(cleaned_findings),
+        diff_truncated=bool(diff_truncated),
+    )
 
 
 def evaluate_review_trigger(

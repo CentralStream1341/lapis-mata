@@ -16,11 +16,14 @@ from lapis_mata.core import (
     DEFAULT_GEMINI_FALLBACK_MODEL,
     DEFAULT_GEMINI_MODEL,
     MAX_GEMINI_RESPONSE_BYTES,
+    MAX_REVIEW_FINDINGS_COUNT,
+    MAX_REVIEW_STRENGTHS_COUNT,
     FallbackReviewProvider,
     GeminiReviewProvider,
     PromptDeliveryMode,
     ReviewCommentRecord,
     ReviewFinding,
+    ReviewFindingInput,
     ReviewProvider,
     ReviewProviderError,
     ReviewRequest,
@@ -30,6 +33,7 @@ from lapis_mata.core import (
     annotate_diff_with_line_numbers,
     bound_diff,
     build_adversarial_review_prompt,
+    build_structured_review_result,
     evaluate_review_trigger,
     extract_reviewed_sha,
     extract_reviewed_shas,
@@ -528,7 +532,9 @@ def test_build_adversarial_review_prompt_supports_mcp_tool_delivery_mode() -> No
 
     assert "必ず次の JSON オブジェクトのみを出力してください" in direct.system_prompt
     assert "必ず次の JSON オブジェクトのみを出力してください" not in mcp_prompt.system_prompt
-    assert "post_review_result(review_json=...)" in mcp_prompt.system_prompt
+    assert "post_review_result" in mcp_prompt.system_prompt
+    assert "verdict" in mcp_prompt.system_prompt
+    assert "findings" in mcp_prompt.system_prompt
     assert "L<行番号>:" in direct.system_prompt
     assert "L<行番号>:" in mcp_prompt.system_prompt
     assert f'<UNTRUSTED_PR_METADATA nonce="{fixed_nonce}">' in mcp_prompt.system_prompt
@@ -1056,3 +1062,126 @@ def test_fallback_review_provider_falls_back_only_on_retryable_errors() -> None:
     assert "primary high demand" in combined_msg
     assert "secondary high demand" in combined_msg
     assert api_key not in combined_msg
+
+
+def test_build_structured_review_result_validation_and_must_fix_downgrade() -> None:
+    # Accepts both ReviewFindingInput instances and dict mappings, normalizing "" / 0 to None.
+    res_lgtm = build_structured_review_result(
+        provider="p",
+        model="m",
+        verdict=" lgtm ",
+        summary="  問題なし  ",
+        strengths=["  簡潔な構成  "],
+        findings=[
+            ReviewFindingInput(
+                severity="optional",
+                title="テスト追加",
+                rationale="根拠",
+                suggestion="改善案",
+                file_path="",
+                line=0,
+            ),
+            {
+                "severity": "optional",
+                "title": "行番号指定あり",
+                "rationale": "根拠2",
+                "suggestion": "改善案2",
+                "file_path": "src/a.py",
+                "line": 42,
+            },
+        ],
+        diff_truncated=True,
+    )
+    assert res_lgtm.verdict == "LGTM"
+    assert res_lgtm.summary == "問題なし"
+    assert res_lgtm.strengths == ("簡潔な構成",)
+    assert res_lgtm.diff_truncated is True
+    assert res_lgtm.findings[0].file_path is None
+    assert res_lgtm.findings[0].line is None
+    assert res_lgtm.findings[1].file_path == "src/a.py"
+    assert res_lgtm.findings[1].line == 42
+
+    # COMMENT or LGTM with must_fix is forcefully downgraded to REQUEST_CHANGES.
+    for raw_verdict in ("LGTM", "COMMENT"):
+        downgraded = build_structured_review_result(
+            provider="p",
+            model="m",
+            verdict=raw_verdict,
+            summary="要修正",
+            findings=[
+                ReviewFindingInput(
+                    severity="must_fix",
+                    title="境界欠陥",
+                    rationale="理由",
+                    suggestion="修正案",
+                )
+            ],
+        )
+        assert downgraded.verdict == "REQUEST_CHANGES"
+
+    # Rejects unknown mapping keys, negative/bool line, empty required fields, bad container types,
+    # and over-limit counts.
+    for kwargs in (
+        {"verdict": "SHIP_IT", "summary": "ok"},
+        {"verdict": "LGTM", "summary": "   "},
+        {"verdict": "LGTM", "summary": "ok", "strengths": "not-a-list"},
+        {"verdict": "LGTM", "summary": "ok", "strengths": ["ok", "  "]},
+        {
+            "verdict": "LGTM",
+            "summary": "ok",
+            "strengths": [f"s{i}" for i in range(MAX_REVIEW_STRENGTHS_COUNT + 1)],
+        },
+        {"verdict": "LGTM", "summary": "ok", "findings": "not-a-list"},
+    ):
+        with pytest.raises(ValueError):
+            build_structured_review_result(
+                provider="p",
+                model="m",
+                verdict=cast("str", kwargs["verdict"]),
+                summary=cast("str", kwargs["summary"]),
+                strengths=cast("list[str]", kwargs.get("strengths", ())),
+                findings=cast("list[ReviewFindingInput]", kwargs.get("findings", ())),
+            )
+
+    for bad_findings in (
+        [
+            {
+                "severity": "optional",
+                "title": "t",
+                "rationale": "r",
+                "suggestion": "s",
+                "extra": 1,
+            }
+        ],
+        [
+            {
+                "severity": "optional",
+                "title": "t",
+                "rationale": "r",
+                "suggestion": "s",
+                "line": -1,
+            }
+        ],
+        [
+            {
+                "severity": "optional",
+                "title": "t",
+                "rationale": "r",
+                "suggestion": "s",
+                "line": True,
+            }
+        ],
+        [{"severity": "optional", "title": "", "rationale": "r", "suggestion": "s"}],
+        [
+            ReviewFindingInput(severity="optional", title="t", rationale="r", suggestion="s")
+            for _ in range(MAX_REVIEW_FINDINGS_COUNT + 1)
+        ],
+    ):
+        with pytest.raises(ValueError):
+            build_structured_review_result(
+                provider="p",
+                model="m",
+                verdict="LGTM",
+                summary="ok",
+                findings=cast("list[ReviewFindingInput]", bad_findings),
+            )

@@ -719,44 +719,50 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
         repo="CentralStream1341/lapis-mata",
         pr_number=4,
         head_sha=SAMPLE_HEAD_SHA,
-        review_json='{"verdict":"LGTM","summary":"ok","strengths":[],"findings":[]}',
+        verdict="LGTM",
+        summary="ok",
         credentials_dir=cred_dir,
     )
     assert rec_out.startswith("ERROR:")
     assert "LAPIS_MATA_CHECK_ACTIVE=1" in rec_out
     monkeypatch.delenv("LAPIS_MATA_CHECK_ACTIVE", raising=False)
 
-    # 2. Rejects raw Markdown / non-JSON before touching network.
-    raw_md_out = post_review_result(
+    # 2. Rejects unsupported verdict / empty summary / invalid finding before touching network.
+    bad_verdict_out = post_review_result(
         repo="CentralStream1341/lapis-mata",
         pr_number=4,
         head_sha=SAMPLE_HEAD_SHA,
-        review_json="## LGTM\nLooks good!",
+        verdict="## LGTM",
+        summary="Looks good!",
         credentials_dir=cred_dir,
     )
-    assert raw_md_out.startswith("ERROR:")
-    assert "Next step:" in raw_md_out
+    assert bad_verdict_out.startswith("ERROR:")
+    assert "Next step:" in bad_verdict_out
+
+    bad_finding_out = post_review_result(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        head_sha=SAMPLE_HEAD_SHA,
+        verdict="REQUEST_CHANGES",
+        summary="総評",
+        findings=[{"severity": "must_fix", "title": "", "rationale": "r", "suggestion": "s"}],
+        credentials_dir=cred_dir,
+    )
+    assert bad_finding_out.startswith("ERROR:")
+    assert "Next step:" in bad_finding_out
 
     # 3. Valid post: downgrades contradictory LGTM+must_fix to REQUEST_CHANGES, forces
     # diff_truncated=True when changed_files>=300, requests ONLY pull_requests:write.
-    contradictory_json = json.dumps(
+    contradictory_findings: list[dict[str, object]] = [
         {
-            "verdict": "LGTM",
-            "summary": "1 件の要検討項目があります。",
-            "strengths": ["設計が明瞭"],
-            "findings": [
-                {
-                    "severity": "must_fix",
-                    "title": "入力検証の追加",
-                    "file_path": "src/a.py",
-                    "line": 10,
-                    "rationale": "境界値が未検証",
-                    "suggestion": "範囲チェックを追加",
-                }
-            ],
-        },
-        ensure_ascii=False,
-    )
+            "severity": "must_fix",
+            "title": "入力検証の追加",
+            "file_path": "src/a.py",
+            "line": 10,
+            "rationale": "境界値が未検証",
+            "suggestion": "範囲チェックを追加",
+        }
+    ]
     post_routes: dict[tuple[str, str], list[RouteResponse]] = {
         ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
         ("POST", "/app/installations/554433/access_tokens"): [_json_bytes({"token": write_token})],
@@ -790,7 +796,10 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
         repo="CentralStream1341/lapis-mata",
         pr_number=4,
         head_sha=SAMPLE_HEAD_SHA,
-        review_json=contradictory_json,
+        verdict="LGTM",
+        summary="1 件の要検討項目があります。",
+        strengths=["設計が明瞭"],
+        findings=contradictory_findings,
         diff_truncated=False,
         credentials_dir=cred_dir,
         api_client=post_client,
@@ -816,7 +825,7 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
     assert "[!WARNING]" in comment_req_body  # Promoted from changed_files=350 >= 300!
 
     # 4. TOCTOU checks: stale SHA, duplicate SHA, closed PR, fork PR, deleted fork, draft PR.
-    ok_json = '{"verdict":"LGTM","summary":"問題ありません。","strengths":[],"findings":[]}'
+    ok_summary = "問題ありません。"
 
     stale_client, stale_handler = _make_offline_client(
         {
@@ -833,7 +842,8 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
         repo="CentralStream1341/lapis-mata",
         pr_number=4,
         head_sha=SAMPLE_HEAD_SHA,
-        review_json=ok_json,
+        verdict="LGTM",
+        summary=ok_summary,
         credentials_dir=cred_dir,
         api_client=stale_client,
     )
@@ -866,7 +876,8 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
         repo="CentralStream1341/lapis-mata",
         pr_number=4,
         head_sha=SAMPLE_HEAD_SHA,
-        review_json=ok_json,
+        verdict="LGTM",
+        summary=ok_summary,
         credentials_dir=cred_dir,
         api_client=dup_client,
     )
@@ -920,7 +931,8 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
             repo="CentralStream1341/lapis-mata",
             pr_number=4,
             head_sha=SAMPLE_HEAD_SHA,
-            review_json=ok_json,
+            verdict="LGTM",
+            summary=ok_summary,
             credentials_dir=cred_dir,
             api_client=toctou_client,
         )
@@ -957,7 +969,8 @@ def test_post_review_result_enforces_schema_minimal_perms_and_toctou_guards(
         repo="CentralStream1341/lapis-mata",
         pr_number=4,
         head_sha=SAMPLE_HEAD_SHA,
-        review_json=ok_json,
+        verdict="LGTM",
+        summary=ok_summary,
         credentials_dir=cred_dir,
         api_client=warn_client,
     )
@@ -1323,7 +1336,8 @@ def test_fetch_pending_review_enforces_utf8_byte_budget_and_large_pr_scaling(
     assert "diff_truncated=true" in jp_out
     assert "L1: +#" in jp_out
     assert "必ず次の JSON オブジェクトのみを出力してください" not in jp_out
-    assert "review_json" in jp_out
+    assert "post_review_result" in jp_out
+    assert "findings" in jp_out
     jp_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', jp_out)
     assert jp_nonce is not None
     jp_closing = f'</UNTRUSTED_PR_DIFF nonce="{jp_nonce.group(1)}">'

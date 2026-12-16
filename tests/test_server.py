@@ -817,7 +817,8 @@ def test_review_queue_server_wrappers_redact_unexpected_exceptions(
             repo="o/r",
             pr_number=1,
             head_sha="1111111",
-            review_json="{}",
+            verdict="LGTM",
+            summary="問題ありません。",
         )
 
     for res in (fetch_res, post_res):
@@ -855,6 +856,7 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
 
     async def _run_reviewer_calls() -> tuple[int, list[str], str]:
         child_env = os.environ.copy()
+        child_env.pop("LAPIS_MATA_CHECK_ACTIVE", None)
         child_env[ROLE_ENV_VAR] = "reviewer"
         child_env["HOME"] = str(tmp_path)
         child_env["LAPIS_MATA_CREDENTIALS_DIR"] = str(missing_creds)
@@ -919,7 +921,8 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
                             "repo": "owner/repo",
                             "pr_number": 1,
                             "head_sha": "abcdef1",
-                            "review_json": "## LGTM",
+                            "verdict": "LGTM",
+                            "summary": "   ",
                         },
                     },
                 }
@@ -935,7 +938,44 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
                             "repo": "owner/repo",
                             "pr_number": 1,
                             "head_sha": "abcdef1",
-                            "review_json": "{not-json",
+                            "verdict": "REQUEST_CHANGES",
+                            "summary": "総評",
+                            "findings": [
+                                {
+                                    "severity": "must_fix",
+                                    "title": "",
+                                    "rationale": "根拠",
+                                    "suggestion": "改善案",
+                                }
+                            ],
+                        },
+                    },
+                }
+            )
+            await _send_and_read(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "post_review_result",
+                        "arguments": {
+                            "repo": "owner/repo",
+                            "pr_number": 1,
+                            "head_sha": "abcdef1",
+                            "verdict": "REQUEST_CHANGES",
+                            "summary": "ok",
+                            "strengths": ["s1"],
+                            "findings": [
+                                {
+                                    "severity": "must_fix",
+                                    "title": "t1",
+                                    "rationale": "r1",
+                                    "suggestion": "g1",
+                                    "file_path": "src/a.py",
+                                    "line": 12,
+                                }
+                            ],
                         },
                     },
                 }
@@ -968,7 +1008,7 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
         if "id" in payload:
             parsed_by_id[payload["id"]] = payload
 
-    for resp_id in (2, 3, 4):
+    for resp_id in (2, 3, 4, 5):
         result_obj = parsed_by_id[resp_id]["result"]
         assert isinstance(result_obj, dict)
         assert not result_obj.get("isError")
@@ -981,6 +1021,8 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
         )
         assert text.startswith("ERROR:")
         assert "Next step:" in text
+        if resp_id == 5:
+            assert "github-app.json" in text
 
     async def _run_dev_rejected_call() -> tuple[int, list[str], str]:
         child_env = os.environ.copy()
@@ -1037,7 +1079,8 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
                             "repo": "owner/repo",
                             "pr_number": 1,
                             "head_sha": "abcdef1",
-                            "review_json": "{}",
+                            "verdict": "LGTM",
+                            "summary": "ok",
                         },
                     },
                 }
@@ -1371,3 +1414,40 @@ def test_mcp_cli_stdio_pr_timeline_tools_schema_and_role_isolation(tmp_path: Pat
     assert set(dev_schemas) == {"list_pr_timeline", "fetch_pr_timeline_entry"}
     for tool_name, prop_names in dev_schemas.items():
         assert "cwd" in prop_names, f"{tool_name} should expose cwd on dev role"
+
+
+def test_mcp_cli_stdio_post_review_result_structured_schema(tmp_path: Path) -> None:
+    async def _get_post_review_props() -> set[str]:
+        child_env = os.environ.copy()
+        child_env[ROLE_ENV_VAR] = "reviewer"
+        child_env["HOME"] = str(tmp_path)
+        server_params = StdioServerParameters(
+            command=_resolve_cli_command(),
+            args=[],
+            env=child_env,
+        )
+        async with (
+            stdio_client(server_params) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+        ):
+            await session.initialize()
+            tools_result = await session.list_tools()
+            for tool in tools_result.tools:
+                if tool.name == "post_review_result":
+                    props = tool.input_schema.get("properties", {})
+                    assert isinstance(props, dict)
+                    return set(props.keys())
+        raise AssertionError("post_review_result not found in reviewer tools")
+
+    props = asyncio.run(asyncio.wait_for(_get_post_review_props(), timeout=15.0))
+    expected_props = {
+        "repo",
+        "pr_number",
+        "head_sha",
+        "verdict",
+        "summary",
+        "strengths",
+        "findings",
+    }
+    assert expected_props.issubset(props)
+    assert "review_json" not in props

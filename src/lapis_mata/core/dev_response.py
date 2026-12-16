@@ -1,19 +1,20 @@
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from lapis_mata.core.github_api import GitHubAPIClient, GitHubAPIError, PullRequestDetail
-from lapis_mata.core.github_auth import (
-    GitHubAuthError,
-    load_github_app_config,
-    load_github_app_config_for_review,
-    mint_installation_token,
+from lapis_mata.core.github_api import GitHubAPIClient, GitHubAPIError
+from lapis_mata.core.github_auth import GitHubAuthError, mint_installation_token
+from lapis_mata.core.pr_common import (
+    _check_not_in_verification_check,
+    _fetch_target_pull_request,
+    _load_app_config_for_target,
+    _resolve_workspace_target,
+    _validate_pr_number,
+    _validate_repo_slug,
 )
 from lapis_mata.core.redaction import format_error, redact_secrets
-from lapis_mata.core.review_feedback import _resolve_workspace_target
 from lapis_mata.core.review_policy import (
     _neutralize_marker_spoofing,
     extract_reviewed_sha,
@@ -23,8 +24,6 @@ from lapis_mata.core.review_policy import (
 from lapis_mata.core.review_policy import (
     extract_dev_response_sha as extract_dev_response_sha,
 )
-from lapis_mata.core.review_queue import _validate_pr_number, _validate_repo_slug
-from lapis_mata.core.submit import CHECK_ACTIVE_ENV_VAR
 
 DEV_RESPONSE_WRITE_PERMISSIONS: dict[str, str] = {"pull_requests": "write"}
 DEV_RESPONSE_MARKER_PREFIX: str = "<!-- lapis-mata-dev-response: sha="
@@ -194,12 +193,12 @@ def post_dev_response(
     api_client: GitHubAPIClient | None = None,
 ) -> str:
     """Append a structured Japanese dev response comment to an open non-fork PR."""
-    if os.environ.get(CHECK_ACTIVE_ENV_VAR) == "1":
-        return format_error(
-            "Refusing to run `post_dev_response` inside an active verification check "
-            "(`LAPIS_MATA_CHECK_ACTIVE=1`).",
-            "Call `post_dev_response` only from an interactive development session.",
-        )
+    recursion_err = _check_not_in_verification_check(
+        "post_dev_response",
+        caller_hint="Call `post_dev_response` only from an interactive development session.",
+    )
+    if recursion_err is not None:
+        return recursion_err
 
     try:
         cleaned_repo = _validate_repo_slug(repo, allow_empty=True)
@@ -242,17 +241,7 @@ def post_dev_response(
     owner, repo_name = target.repo_slug.split("/", 1)
 
     try:
-        if target.repo_root is not None:
-            config = load_github_app_config(
-                target.repo_root,
-                target.repo_slug,
-                credentials_dir=credentials_dir,
-            )
-        else:
-            config = load_github_app_config_for_review(
-                expected_repo_full_name=target.repo_slug,
-                credentials_dir=credentials_dir,
-            )
+        config = _load_app_config_for_target(target, credentials_dir=credentials_dir)
 
         write_token = mint_installation_token(
             config,
@@ -262,36 +251,19 @@ def post_dev_response(
         )
         minted_tokens.append(write_token)
 
-        pr: PullRequestDetail
-        if validated_pr > 0:
-            pr = client.get_pull_request(
-                token=write_token,
-                owner=owner,
-                repo=repo_name,
-                pull_number=validated_pr,
+        pr, pr_err = _fetch_target_pull_request(
+            client,
+            token=write_token,
+            target=target,
+            pr_number=validated_pr,
+            minted_tokens=minted_tokens,
+        )
+        if pr is None:
+            return pr_err or format_error(
+                "Failed to resolve target PR.",
+                "Pass `pr_number` explicitly or run from a Git feature branch.",
+                secrets=minted_tokens,
             )
-        else:
-            assert target.head_branch is not None
-            matches = client.find_open_pull_requests_by_head(
-                token=write_token,
-                owner=owner,
-                repo=repo_name,
-                head_branch=target.head_branch,
-            )
-            if not matches:
-                return format_error(
-                    f"No open PR found in `{target.repo_slug}` for branch `{target.head_branch}`.",
-                    "Submit a PR via submit_for_review or pass `pr_number` explicitly.",
-                    secrets=minted_tokens,
-                )
-            if len(matches) > 1:
-                pr_nums = ", ".join(f"#{item.number}" for item in matches)
-                return format_error(
-                    f"Multiple open PRs found for branch `{target.head_branch}`: {pr_nums}.",
-                    "Pass `pr_number` explicitly to select a single PR.",
-                    secrets=minted_tokens,
-                )
-            pr = matches[0]
 
         if pr.is_fork:
             return format_error(
