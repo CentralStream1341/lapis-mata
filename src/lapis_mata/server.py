@@ -222,13 +222,19 @@ def fetch_pending_review(
     repo: str = "",
     pr_number: int = 0,
     max_diff_chars: int = DEFAULT_REVIEW_FETCH_DIFF_CHARS,
+    head_sha: str = "",
+    file_paths: tuple[str, ...] = (),
+    diff_offset: int = 0,
 ) -> str:
-    """Fetch the next unreviewed PR payload (read-only API, nonce-isolated)."""
+    """Fetch the next unreviewed PR payload or head_sha-pinned file diff slice."""
     try:
         return fetch_pending_review_core(
             repo=repo,
             pr_number=pr_number,
             max_diff_chars=max_diff_chars,
+            head_sha=head_sha,
+            file_paths=file_paths,
+            diff_offset=diff_offset,
         )
     except Exception as exc:
         logger.error(

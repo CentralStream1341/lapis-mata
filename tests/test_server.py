@@ -1056,6 +1056,52 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
 def test_fetch_pending_review_wrapper_uses_default_diff_budget() -> None:
     sig = inspect.signature(fetch_pending_review)
     assert sig.parameters["max_diff_chars"].default == DEFAULT_REVIEW_FETCH_DIFF_CHARS
+    assert sig.parameters["head_sha"].default == ""
+    assert sig.parameters["file_paths"].default == ()
+    assert sig.parameters["diff_offset"].default == 0
+
+
+def test_mcp_cli_stdio_fetch_pending_review_paging_args(tmp_path: Path) -> None:
+    missing_creds = tmp_path / "missing-creds"
+
+    async def _call_paging() -> dict[str, object]:
+        child_env = os.environ.copy()
+        child_env[ROLE_ENV_VAR] = "reviewer"
+        child_env["HOME"] = str(tmp_path)
+        child_env["LAPIS_MATA_CREDENTIALS_DIR"] = str(missing_creds)
+        server_params = StdioServerParameters(
+            command=_resolve_cli_command(),
+            args=[],
+            env=child_env,
+        )
+        async with (
+            stdio_client(server_params) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "fetch_pending_review",
+                {
+                    "repo": "owner/repo",
+                    "pr_number": 1,
+                    "head_sha": "a" * 40,
+                    "file_paths": ["tests/a.py"],
+                    "diff_offset": 0,
+                },
+            )
+            return result.model_dump(by_alias=True)
+
+    resp = asyncio.run(asyncio.wait_for(_call_paging(), timeout=15.0))
+    assert not resp.get("isError")
+    content = resp["content"]
+    assert isinstance(content, list)
+    text = "\n".join(
+        str(item["text"])
+        for item in content
+        if isinstance(item, dict) and item.get("type") == "text"
+    )
+    assert text.startswith("ERROR:")
+    assert "Next step:" in text
 
 
 def test_fetch_pr_review_feedback_wrapper_redacts_unexpected_exceptions(

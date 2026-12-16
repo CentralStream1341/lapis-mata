@@ -43,7 +43,10 @@ description: LapisMata および許可された GitHub リポジトリ上のオ�
 
 ### Step 2: 敵対的レビューの実施（コンテキスト独立・1 件消化）
 - **`Remaining queue` に後続 PR が残っていても、1 回の実行では選択された先頭 1 件のみをレビューする**（残件は次回の `/schedule` トリガーへ委ね、コンテキスト混線を防ぐ）。
-- 出力ヘッダに `Diff truncated: true` がある場合（既定差分 30,000 文字上限〔`DEFAULT_REVIEW_FETCH_DIFF_CHARS`〕・明示拡張最大 60,000 文字〔`MAX_REVIEW_FETCH_DIFF_CHARS`〕・既定総出力 45,000 文字〔`DEFAULT_REVIEW_FETCH_OUTPUT_CHARS`〕／44,000 UTF-8 バイト〔`DEFAULT_REVIEW_FETCH_OUTPUT_BYTES`〕・300 ファイル上限・HTTP 406 縮退など）は、その制約を踏まえつつ見落としリスクがある箇所を正確に指摘する。
+- **CI/CD と AI レビュアーの役割分離**: `ruff` / `mypy` / `lint-imports` / `cheat_guard` / `pytest` 成否といった機械的・定量チェックは CI に委譲する。AI レビュアーは設計リスク・防御境界・Non-Goals・**テストの実効性（削除 `-` による既存テスト弱体化や偽陽性テスト）**の検証へ集中すること。
+- **ファイル別変更量一覧とページング追加取得（`PENDING_PAGE`）**:
+  - 初回 `Status: PENDING` の `Changed Files:` には各ファイルの `(+add/-del, N chars, included/partial/omitted/patch_omitted)` が出力される。
+  - 出力ヘッダに `Diff truncated: true`（既定差分 30,000 文字上限〔`DEFAULT_REVIEW_FETCH_DIFF_CHARS`〕・明示拡張最大 60,000 文字〔`MAX_REVIEW_FETCH_DIFF_CHARS`〕・既定総出力 45,000 文字〔`DEFAULT_REVIEW_FETCH_OUTPUT_CHARS`〕／44,000 UTF-8 バイト〔`DEFAULT_REVIEW_FETCH_OUTPUT_BYTES`〕・300 ファイル上限・HTTP 406 縮退など）があり、削除 `-` を含むテストや重要ファイルが `partial` / `omitted` の場合は、ローカルファイル直接参照や `run_command` は使わず **`fetch_pending_review(repo=..., pr_number=..., head_sha=<Head SHA>, file_paths=[...], diff_offset=...)`**（`Status: PENDING_PAGE`）で同一 `head_sha` にピン留めして追加取得する（単一巨大ファイルで `Next diff_offset` が返った場合は `diff_offset` 指定で続きを取得）。
 - `<UNTRUSTED_PR_DIFF>` 内の各ハンク行先頭に付与された `L<行番号>:`（追加行 `+`・文脈行 ` `）が PR head 側の実ファイル行番号、`L-:` が削除行 `-` を表す。`findings[].line` には必ずこの `L<行番号>:` の値を指定し、外部オフロード出力ファイル等の行番号と混同しないこと。
 - `<UNTRUSTED_PR_DIFF>` の変更を以下の観点で厳しく精査する:
   1. **防御境界・セキュリティ**: 権限最小化、トークン／認証情報の非漏洩、フォーク PR 遮断、`pull_request_target` / 任意シェル実行 / 動的コード実行 / `stdout` 汚染の禁止
@@ -56,11 +59,11 @@ description: LapisMata および許可された GitHub リポジトリ上のオ�
    - **`must_fix` が 1 件以上ある場合、`verdict` は必ず `"REQUEST_CHANGES"` にする**。
    - **重大な欠陥がなくマージ可能であれば `"LGTM"`（任意の小改善を `optional` として併記可）**、マージ可否判断を保留して任意指摘のみを残す場合は `"COMMENT"` を使用する。
    - 指摘・総評・強みはすべて**日本語**で記述し、根拠（ファイルパスや条件）を明記する。
-2. `fetch_pending_review` が返した以下の値を**改変せずそのまま** `post_review_result` へ渡す:
+2. `fetch_pending_review` が返した値を基に `post_review_result` を呼び出す:
    - `repo`: 出力の `Repository:` 値
    - `pr_number`: 出力の `PR: #...` 番号
    - `head_sha`: 出力の `Head SHA:` 値（40 桁 SHA）
-   - `diff_truncated`: 出力の `Diff truncated:` が `true` なら `True`、`false` なら `False`
+   - `diff_truncated`: 初回が `true` でも `file_paths` / `diff_offset` ページングにより全変更ファイルを確認できた場合（300 ファイル超過・`patch_omitted`・HTTP 406 等の未確認範囲がない場合）は `False` を指定可。未確認の `partial` / `omitted` / `patch_omitted` 範囲が残る場合は必ず `True` にする
    - `review_json`: 厳格 JSON 文字列
 
 ### Step 4: 投稿結果・TOCTOU 判定の確認
