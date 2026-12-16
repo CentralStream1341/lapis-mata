@@ -23,6 +23,7 @@ from lapis_mata.server import (
     create_server,
     ensure_stderr_logging,
     fetch_pending_review,
+    fetch_pr_review_feedback,
     inspect_workspace,
     ping,
     post_review_result,
@@ -704,6 +705,7 @@ def test_resolve_server_role_and_create_server_tool_isolation(
         "inspect_workspace",
         "submit_for_review",
         "validate_decision_table",
+        "fetch_pr_review_feedback",
         "fetch_pending_review",
         "post_review_result",
     }
@@ -712,6 +714,7 @@ def test_resolve_server_role_and_create_server_tool_isolation(
         "inspect_workspace",
         "submit_for_review",
         "validate_decision_table",
+        "fetch_pr_review_feedback",
     }
     assert reviewer_tools == {
         "ping",
@@ -725,13 +728,24 @@ def test_resolve_server_role_and_create_server_tool_isolation(
     [
         (
             "dev",
-            {"ping", "inspect_workspace", "submit_for_review", "validate_decision_table"},
+            {
+                "ping",
+                "inspect_workspace",
+                "submit_for_review",
+                "validate_decision_table",
+                "fetch_pr_review_feedback",
+            },
             {"fetch_pending_review", "post_review_result"},
         ),
         (
             "reviewer",
             {"ping", "fetch_pending_review", "post_review_result"},
-            {"inspect_workspace", "submit_for_review", "validate_decision_table"},
+            {
+                "inspect_workspace",
+                "submit_for_review",
+                "validate_decision_table",
+                "fetch_pr_review_feedback",
+            },
         ),
     ],
 )
@@ -1037,3 +1051,74 @@ def test_mcp_cli_stdio_review_queue_tools_call_and_role_enforcement(tmp_path: Pa
 def test_fetch_pending_review_wrapper_uses_default_diff_budget() -> None:
     sig = inspect.signature(fetch_pending_review)
     assert sig.parameters["max_diff_chars"].default == DEFAULT_REVIEW_FETCH_DIFF_CHARS
+
+
+def test_fetch_pr_review_feedback_wrapper_redacts_unexpected_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "ghs_unexpected_feedback_wrapper_secret_98765"
+
+    def _boom(**_kwargs: object) -> str:
+        raise RuntimeError(f"boom with token={secret}")
+
+    monkeypatch.setattr(server_module, "fetch_pr_review_feedback_core", _boom)
+
+    with caplog.at_level(logging.ERROR, logger="lapis_mata.server"):
+        res = fetch_pr_review_feedback(repo="o/r", pr_number=1)
+
+    assert len(res) <= MAX_OUTPUT_CHARS
+    assert res.startswith("ERROR:")
+    assert secret not in res
+    assert "[REDACTED]" in res
+    assert "Next step:" in res
+    assert secret not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+
+def test_mcp_cli_stdio_feedback_tool_role_enforcement(tmp_path: Path) -> None:
+    missing_creds = tmp_path / "missing-creds"
+
+    async def _call_feedback(role_env: str) -> dict[str, object]:
+        child_env = os.environ.copy()
+        child_env[ROLE_ENV_VAR] = role_env
+        child_env["HOME"] = str(tmp_path)
+        child_env["LAPIS_MATA_CREDENTIALS_DIR"] = str(missing_creds)
+        server_params = StdioServerParameters(
+            command=_resolve_cli_command(),
+            args=[],
+            env=child_env,
+        )
+        async with (
+            stdio_client(server_params) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "fetch_pr_review_feedback",
+                {"repo": "owner/repo", "pr_number": 1},
+            )
+            return result.model_dump(by_alias=True)
+
+    dev_result = asyncio.run(asyncio.wait_for(_call_feedback("dev"), timeout=15.0))
+    assert not dev_result.get("isError")
+    dev_content = dev_result["content"]
+    assert isinstance(dev_content, list)
+    dev_text = "\n".join(
+        str(item["text"])
+        for item in dev_content
+        if isinstance(item, dict) and item.get("type") == "text"
+    )
+    assert dev_text.startswith("ERROR:")
+    assert "Next step:" in dev_text
+
+    reviewer_result = asyncio.run(asyncio.wait_for(_call_feedback("reviewer"), timeout=15.0))
+    assert reviewer_result.get("isError") is True
+    reviewer_content = reviewer_result["content"]
+    assert isinstance(reviewer_content, list)
+    reviewer_text = "\n".join(
+        str(item["text"])
+        for item in reviewer_content
+        if isinstance(item, dict) and item.get("type") == "text"
+    )
+    assert "Unknown tool: fetch_pr_review_feedback" in reviewer_text

@@ -13,6 +13,7 @@ from lapis_mata.core import (
     redact_secrets,
 )
 from lapis_mata.core import fetch_pending_review as fetch_pending_review_core
+from lapis_mata.core import fetch_pr_review_feedback as fetch_pr_review_feedback_core
 from lapis_mata.core import inspect_workspace as inspect_workspace_core
 from lapis_mata.core import post_review_result as post_review_result_core
 from lapis_mata.core import submit_for_review as submit_for_review_core
@@ -154,6 +155,34 @@ def validate_decision_table(
         )
 
 
+def fetch_pr_review_feedback(
+    cwd: str = "",
+    repo: str = "",
+    pr_number: int = 0,
+    include_all_rounds: bool = False,
+    include_human_comments: bool = True,
+) -> str:
+    """Fetch independent LapisMata PR review feedback and trusted maintainer comments."""
+    try:
+        return fetch_pr_review_feedback_core(
+            cwd=cwd,
+            repo=repo,
+            pr_number=pr_number,
+            include_all_rounds=include_all_rounds,
+            include_human_comments=include_human_comments,
+        )
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in fetch_pr_review_feedback: %s",
+            redact_secrets(str(exc)),
+        )
+        return format_error(
+            "Unexpected failure while fetching PR review feedback.",
+            "Inspect server stderr logs and GitHub App permissions, then retry.",
+            detail=str(exc),
+        )
+
+
 def fetch_pending_review(
     repo: str = "",
     pr_number: int = 0,
@@ -218,6 +247,7 @@ def create_server(role: ServerRole | None = None) -> MCPServer:
         server.add_tool(inspect_workspace)
         server.add_tool(submit_for_review)
         server.add_tool(validate_decision_table)
+        server.add_tool(fetch_pr_review_feedback)
     if effective_role in {"all", "reviewer"}:
         server.add_tool(fetch_pending_review)
         server.add_tool(post_review_result)

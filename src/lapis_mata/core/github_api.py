@@ -415,6 +415,35 @@ class GitHubAPIClient:
             return None
         return _parse_pr_info(data[0])
 
+    def find_open_pull_requests_by_head(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        head_branch: str,
+    ) -> list[PullRequestDetail]:
+        query = urllib.parse.urlencode(
+            {
+                "head": f"{owner}:{head_branch}",
+                "state": "open",
+                "per_page": "10",
+            }
+        )
+        path = (
+            f"/repos/{urllib.parse.quote(owner, safe='')}/"
+            f"{urllib.parse.quote(repo, safe='')}/pulls?{query}"
+        )
+        data = self._request_json(
+            "GET",
+            path,
+            authorization=f"Bearer {token}",
+            secrets=[token],
+        )
+        if not isinstance(data, list):
+            raise GitHubAPIError("Unexpected GitHub PR list response (expected JSON array).")
+        return [_parse_pr_detail(item) for item in data]
+
     def create_pull_request(
         self,
         *,
@@ -579,11 +608,15 @@ class GitHubAPIClient:
                 body = item.get("body")
                 user = item.get("user")
                 login = user.get("login", "") if isinstance(user, dict) else ""
+                association = item.get("author_association", "")
+                created_at = item.get("created_at", "")
                 if isinstance(body, str):
                     records.append(
                         ReviewCommentRecord(
                             body=body,
                             author_login=login if isinstance(login, str) else "",
+                            author_association=association if isinstance(association, str) else "",
+                            created_at=created_at if isinstance(created_at, str) else "",
                         )
                     )
             has_next = bool(_LINK_NEXT_RE.search(link_header))
