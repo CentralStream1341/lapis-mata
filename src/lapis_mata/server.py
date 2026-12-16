@@ -8,7 +8,7 @@ from mcp.server.mcpserver import MCPServer
 from lapis_mata import __version__
 from lapis_mata.core import (
     DEFAULT_PULL_REVIEWER_MODEL_LABEL,
-    REVIEW_FETCH_MAX_DIFF_CHARS,
+    DEFAULT_REVIEW_FETCH_DIFF_CHARS,
     format_error,
     redact_secrets,
 )
@@ -157,7 +157,7 @@ def validate_decision_table(
 def fetch_pending_review(
     repo: str = "",
     pr_number: int = 0,
-    max_diff_chars: int = REVIEW_FETCH_MAX_DIFF_CHARS,
+    max_diff_chars: int = DEFAULT_REVIEW_FETCH_DIFF_CHARS,
 ) -> str:
     """Fetch the next unreviewed PR payload (read-only API, nonce-isolated)."""
     try:

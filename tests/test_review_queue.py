@@ -16,7 +16,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from lapis_mata.core import (
     DEFAULT_PULL_REVIEWER_MODEL_LABEL,
     DEFAULT_PULL_REVIEWER_PROVIDER,
+    DEFAULT_REVIEW_FETCH_DIFF_CHARS,
+    DEFAULT_REVIEW_FETCH_OUTPUT_BYTES,
+    DEFAULT_REVIEW_FETCH_OUTPUT_CHARS,
     MAX_OUTPUT_CHARS,
+    MAX_REVIEW_FETCH_DIFF_CHARS,
+    MAX_REVIEW_FETCH_OUTPUT_BYTES,
     MAX_REVIEW_FETCH_OUTPUT_CHARS,
     REVIEW_FETCH_MAX_DIFF_CHARS,
     REVIEW_READ_PERMISSIONS,
@@ -1233,3 +1238,178 @@ def test_fetch_pending_review_repo_omission_and_explicit_pr_skips(tmp_path: Path
         )
         assert skip_out.startswith(expected_prefix), f"{skip_label}: {skip_out}"
         assert expected_reason in skip_out, f"{skip_label}: {skip_out}"
+
+
+def test_fetch_pending_review_enforces_utf8_byte_budget_and_large_pr_scaling(
+    tmp_path: Path,
+) -> None:
+    cred_dir = _write_review_credentials(
+        tmp_path / "creds",
+        allowed_repositories=["CentralStream1341/lapis-mata"],
+    )
+    read_token = "ghs_utf8BudgetTestToken1234567890"
+    b64_agents = base64.b64encode(b"# Base AGENTS\n").decode("ascii")
+
+    # 1. Multibyte Japanese diff: < 30,000 chars but > 44,000 UTF-8 bytes under default limit.
+    jp_patch = "@@ -0,0 +1,600 @@\n" + "".join(
+        f"+# 日本語行{i:03d}_" + ("あ" * 28) + "\n" for i in range(600)
+    )
+    assert len(jp_patch) < DEFAULT_REVIEW_FETCH_DIFF_CHARS
+    assert len(jp_patch.encode("utf-8")) > DEFAULT_REVIEW_FETCH_OUTPUT_BYTES
+
+    jp_client, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "files": [
+                            {
+                                "filename": "src/jp.py",
+                                "status": "added",
+                                "additions": 600,
+                                "deletions": 0,
+                                "patch": jp_patch,
+                            }
+                        ]
+                    }
+                )
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(b"# Base AGENTS\n"),
+                        "content": b64_agents,
+                    }
+                )
+            ],
+        }
+    )
+    jp_out = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        credentials_dir=cred_dir,
+        api_client=jp_client,
+    )
+    assert jp_out.startswith("Status: PENDING\n")
+    assert len(jp_out) <= DEFAULT_REVIEW_FETCH_OUTPUT_CHARS
+    assert len(jp_out.encode("utf-8")) <= DEFAULT_REVIEW_FETCH_OUTPUT_BYTES
+    assert "Diff truncated: true\n" in jp_out
+    assert "diff_truncated=true" in jp_out
+    assert "L1: +#" in jp_out
+    assert "必ず次の JSON オブジェクトのみを出力してください" not in jp_out
+    assert "review_json" in jp_out
+    jp_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', jp_out)
+    assert jp_nonce is not None
+    jp_closing = f'</UNTRUSTED_PR_DIFF nonce="{jp_nonce.group(1)}">'
+    assert jp_closing in jp_out
+    assert jp_out.index(jp_closing) < jp_out.index("\nNext step:")
+
+    # 2. Explicit large-PR opt-in (max_diff_chars=MAX_REVIEW_FETCH_DIFF_CHARS) scales budgets.
+    large_ascii_patch = "@@ -0,0 +1,1000 @@\n" + "".join(
+        f"+val_{i:04d} = " + ("x" * 30) + "\n" for i in range(1000)
+    )
+    assert len(large_ascii_patch) > DEFAULT_REVIEW_FETCH_DIFF_CHARS
+    assert len(large_ascii_patch) < MAX_REVIEW_FETCH_DIFF_CHARS
+
+    large_client, _ = _make_offline_client(
+        {
+            ("GET", "/app"): [_json_bytes({"slug": "lapis-mata-bot"})],
+            ("POST", "/app/installations/554433/access_tokens"): [
+                _json_bytes({"token": read_token})
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/pulls/4"): [
+                _json_bytes(_pr_payload(number=4, head_sha=SAMPLE_HEAD_SHA))
+            ],
+            ("GET", "/repos/CentralStream1341/lapis-mata/issues/4/comments?per_page=100&page=1"): [
+                _json_bytes([])
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/compare/{SAMPLE_BASE_SHA}...{SAMPLE_HEAD_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "files": [
+                            {
+                                "filename": "src/big.py",
+                                "status": "added",
+                                "additions": 1000,
+                                "deletions": 0,
+                                "patch": large_ascii_patch,
+                            }
+                        ]
+                    }
+                )
+            ],
+            (
+                "GET",
+                f"/repos/CentralStream1341/lapis-mata/contents/AGENTS.md?ref={SAMPLE_BASE_SHA}",
+            ): [
+                _json_bytes(
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": len(b"# Base AGENTS\n"),
+                        "content": b64_agents,
+                    }
+                )
+            ],
+        }
+    )
+    large_out = fetch_pending_review(
+        repo="CentralStream1341/lapis-mata",
+        pr_number=4,
+        max_diff_chars=MAX_REVIEW_FETCH_DIFF_CHARS,
+        credentials_dir=cred_dir,
+        api_client=large_client,
+    )
+    assert large_out.startswith("Status: PENDING\n")
+    assert "Diff truncated: false\n" in large_out
+    assert len(large_out) > DEFAULT_REVIEW_FETCH_OUTPUT_CHARS
+    assert len(large_out.encode("utf-8")) <= MAX_REVIEW_FETCH_OUTPUT_BYTES
+    large_nonce = re.search(r'<UNTRUSTED_PR_DIFF nonce="([0-9a-f]+)">', large_out)
+    assert large_nonce is not None
+    large_closing = f'</UNTRUSTED_PR_DIFF nonce="{large_nonce.group(1)}">'
+    assert large_closing in large_out
+    assert large_out.index(large_closing) < large_out.index("\nNext step:")
+
+    # 3. Validation boundaries on max_diff_chars.
+    for invalid_max in (0, True, MAX_REVIEW_FETCH_DIFF_CHARS + 1):
+        err = fetch_pending_review(max_diff_chars=invalid_max)
+        assert err.startswith("ERROR:")
+        assert "Next step:" in err
+
+    # 4. Direct multibyte UTF-8 byte truncation never splits characters or drops closing tag.
+    tight_open = '<UNTRUSTED_PR_DIFF nonce="0123456789abcdef0123456789abcdef">'
+    tight_close = '</UNTRUSTED_PR_DIFF nonce="0123456789abcdef0123456789abcdef">'
+    bounded = _format_bounded_pending_output(
+        header_lines=["Status: PENDING", "Diff truncated: true"],
+        prompt_body=f"{tight_open}\n{'あ' * 1_000}\n{tight_close}",
+        footer_line="Next step: call post_review_result.",
+        secrets=[],
+        max_chars=5_000,
+        max_bytes=600,
+        closing_tag=tight_close,
+    )
+    assert len(bounded.encode("utf-8")) <= 600
+    assert "\ufffd" not in bounded
+    assert tight_close in bounded
+    assert bounded.index(tight_close) < bounded.index("\nNext step:")

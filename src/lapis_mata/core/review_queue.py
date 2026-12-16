@@ -31,8 +31,16 @@ from lapis_mata.core.review_policy import (
 from lapis_mata.core.review_prompt import BuiltReviewPrompt, build_adversarial_review_prompt
 from lapis_mata.core.review_provider import ReviewProviderError, parse_review_response_json
 
-REVIEW_FETCH_MAX_DIFF_CHARS: int = 30_000
-MAX_REVIEW_FETCH_OUTPUT_CHARS: int = 45_000
+DEFAULT_REVIEW_FETCH_DIFF_CHARS: int = 30_000
+MAX_REVIEW_FETCH_DIFF_CHARS: int = 60_000
+# Backward-compatible alias for the hard upper limit of `max_diff_chars`.
+REVIEW_FETCH_MAX_DIFF_CHARS: int = MAX_REVIEW_FETCH_DIFF_CHARS
+
+DEFAULT_REVIEW_FETCH_OUTPUT_CHARS: int = 45_000
+DEFAULT_REVIEW_FETCH_OUTPUT_BYTES: int = 44_000
+MAX_REVIEW_FETCH_OUTPUT_BYTES: int = 120_000
+# Backward-compatible alias for the default output character budget.
+MAX_REVIEW_FETCH_OUTPUT_CHARS: int = DEFAULT_REVIEW_FETCH_OUTPUT_CHARS
 MAX_MODEL_LABEL_CHARS: int = 100
 REVIEW_READ_PERMISSIONS: dict[str, str] = {"contents": "read", "pull_requests": "read"}
 REVIEW_WRITE_PERMISSIONS: dict[str, str] = {"pull_requests": "write"}
@@ -115,27 +123,75 @@ def _validate_pr_number(pr_number: int, *, allow_zero: bool) -> int:
     return pr_number
 
 
+def _resolve_output_budgets(max_diff_chars: int) -> tuple[int, int]:
+    if max_diff_chars <= DEFAULT_REVIEW_FETCH_DIFF_CHARS:
+        return DEFAULT_REVIEW_FETCH_OUTPUT_CHARS, DEFAULT_REVIEW_FETCH_OUTPUT_BYTES
+    overhead_chars = DEFAULT_REVIEW_FETCH_OUTPUT_CHARS - DEFAULT_REVIEW_FETCH_DIFF_CHARS
+    return max_diff_chars + overhead_chars, MAX_REVIEW_FETCH_OUTPUT_BYTES
+
+
+def _slice_prefix_to_limits(text: str, *, max_chars: int, max_bytes: int | None) -> str:
+    if max_chars <= 0 or (max_bytes is not None and max_bytes <= 0) or not text:
+        return ""
+    candidate = text[:max_chars] if len(text) > max_chars else text
+    if max_bytes is None:
+        return candidate
+    encoded = candidate.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return candidate
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _format_bounded_pending_output(
     *,
     header_lines: list[str],
     prompt_body: str,
     footer_line: str,
     secrets: list[str],
-    max_chars: int = MAX_REVIEW_FETCH_OUTPUT_CHARS,
+    max_chars: int = DEFAULT_REVIEW_FETCH_OUTPUT_CHARS,
+    max_bytes: int | None = None,
     closing_tag: str = "",
 ) -> str:
-    header_block = "\n".join(header_lines) + "\n\n"
-    footer_block = f"\n\n{footer_line}"
-    fixed_len = len(header_block) + len(footer_block)
-    budget = max(0, max_chars - fixed_len)
-    if len(prompt_body) <= budget:
-        bounded_prompt = prompt_body
-    elif closing_tag and budget > len(closing_tag) + 32:
+    header_block = redact_secrets("\n".join(header_lines) + "\n\n", secrets)
+    footer_block = redact_secrets(f"\n\n{footer_line}", secrets)
+    safe_prompt_body = redact_secrets(prompt_body, secrets)
+
+    char_budget = max(0, max_chars - len(header_block) - len(footer_block))
+    byte_budget: int | None = None
+    if max_bytes is not None:
+        fixed_bytes = len(header_block.encode("utf-8")) + len(footer_block.encode("utf-8"))
+        byte_budget = max(0, max_bytes - fixed_bytes)
+
+    fits_chars = len(safe_prompt_body) <= char_budget
+    fits_bytes = byte_budget is None or len(safe_prompt_body.encode("utf-8")) <= byte_budget
+
+    if fits_chars and fits_bytes:
+        bounded_prompt = safe_prompt_body
+    elif closing_tag:
         suffix = f"\n... [truncated]\n{closing_tag}"
-        inner_budget = max(0, budget - len(suffix))
-        bounded_prompt = f"{prompt_body[:inner_budget]}{suffix}"
+        suffix_bytes = len(suffix.encode("utf-8"))
+        if char_budget > len(suffix) and (byte_budget is None or byte_budget > suffix_bytes):
+            inner_char_budget = char_budget - len(suffix)
+            inner_byte_budget = None if byte_budget is None else byte_budget - suffix_bytes
+            prefix = _slice_prefix_to_limits(
+                safe_prompt_body,
+                max_chars=inner_char_budget,
+                max_bytes=inner_byte_budget,
+            )
+            bounded_prompt = f"{prefix}{suffix}"
+        else:
+            bounded_prompt = _slice_prefix_to_limits(
+                safe_prompt_body,
+                max_chars=char_budget,
+                max_bytes=byte_budget,
+            )
     else:
-        bounded_prompt = truncate_output(prompt_body, max_chars=budget, keep_tail=False)
+        bounded_prompt = _slice_prefix_to_limits(
+            safe_prompt_body,
+            max_chars=char_budget,
+            max_bytes=byte_budget,
+        )
+
     combined = f"{header_block}{bounded_prompt}{footer_block}"
     return redact_secrets(combined, secrets)
 
@@ -144,7 +200,7 @@ def fetch_pending_review(
     *,
     repo: str = "",
     pr_number: int = 0,
-    max_diff_chars: int = REVIEW_FETCH_MAX_DIFF_CHARS,
+    max_diff_chars: int = DEFAULT_REVIEW_FETCH_DIFF_CHARS,
     credentials_dir: Path | None = None,
     api_client: GitHubAPIClient | None = None,
 ) -> str:
@@ -156,17 +212,17 @@ def fetch_pending_review(
             isinstance(max_diff_chars, bool)
             or not isinstance(max_diff_chars, int)
             or max_diff_chars < 1
-            or max_diff_chars > REVIEW_FETCH_MAX_DIFF_CHARS
+            or max_diff_chars > MAX_REVIEW_FETCH_DIFF_CHARS
         ):
             raise ValueError(
-                f"`max_diff_chars` must be between 1 and {REVIEW_FETCH_MAX_DIFF_CHARS} "
+                f"`max_diff_chars` must be between 1 and {MAX_REVIEW_FETCH_DIFF_CHARS} "
                 f"(got {max_diff_chars!r})."
             )
     except ValueError as exc:
         return format_error(
             str(exc),
             "Pass a valid `repo` ('owner/repo' or ''), non-negative `pr_number`, "
-            f"and `max_diff_chars` in 1..{REVIEW_FETCH_MAX_DIFF_CHARS}.",
+            f"and `max_diff_chars` in 1..{MAX_REVIEW_FETCH_DIFF_CHARS}.",
         )
 
     minted_tokens: list[str] = []
@@ -349,7 +405,11 @@ def fetch_pending_review(
             agents_md=base_agents_md,
             max_diff_chars=max_diff_chars,
         )
-        built = build_adversarial_review_prompt(request, secrets_to_redact=minted_tokens)
+        built = build_adversarial_review_prompt(
+            request,
+            secrets_to_redact=minted_tokens,
+            delivery_mode="mcp_tool",
+        )
         over_300_files = (
             selected.pr.changed_files_count is not None
             and selected.pr.changed_files_count >= MAX_COMPARE_FILES_LIMIT
@@ -399,42 +459,87 @@ def fetch_pending_review(
             lines.append(f"Remaining queue ({len(remaining)}): {remaining_summary}")
             return lines
 
+        output_max_chars, output_max_bytes = _resolve_output_budgets(max_diff_chars)
         next_step = _build_next_step(diff_truncated)
         prompt_body = _build_prompt_body(built)
         initial_headers = _build_headers(diff_truncated)
-        projected_len = (
-            len("\n".join(initial_headers) + "\n\n")
-            + len(prompt_body)
-            + len(f"\n\nNext step: {next_step}")
-        )
+        opening_tag = f'<UNTRUSTED_PR_DIFF nonce="{built.nonce}">'
         closing_tag = f'</UNTRUSTED_PR_DIFF nonce="{built.nonce}">'
-        if projected_len > MAX_REVIEW_FETCH_OUTPUT_CHARS:
+
+        def _measure_output(headers: list[str], body: str, step: str) -> tuple[int, int]:
+            projected = redact_secrets(
+                "\n".join(headers) + "\n\n" + body + f"\n\nNext step: {step}",
+                minted_tokens,
+            )
+            return len(projected), len(projected.encode("utf-8"))
+
+        projected_chars, projected_bytes = _measure_output(initial_headers, prompt_body, next_step)
+        if projected_chars > output_max_chars or projected_bytes > output_max_bytes:
             diff_truncated = True
             next_step = _build_next_step(True)
             initial_headers = _build_headers(True)
-            recalculated_len = (
-                len("\n".join(initial_headers) + "\n\n")
-                + len(prompt_body)
-                + len(f"\n\nNext step: {next_step}")
-            )
-            excess = recalculated_len - MAX_REVIEW_FETCH_OUTPUT_CHARS
-            if excess > 0:
-                current_diff_chars = min(built.original_diff_chars, max_diff_chars)
-                shrunk_diff_chars = max(1, current_diff_chars - excess - 256)
-                if shrunk_diff_chars < max_diff_chars:
-                    built = build_adversarial_review_prompt(
-                        replace(request, max_diff_chars=shrunk_diff_chars),
-                        nonce=built.nonce,
-                        secrets_to_redact=minted_tokens,
+            active_diff_limit = max_diff_chars
+            start_marker = f"{opening_tag}\n"
+            end_marker = f"\n{closing_tag}"
+
+            for _ in range(4):
+                recalc_chars, recalc_bytes = _measure_output(
+                    initial_headers,
+                    prompt_body,
+                    next_step,
+                )
+                if recalc_chars <= output_max_chars and recalc_bytes <= output_max_bytes:
+                    break
+
+                start_idx = built.user_prompt.find(start_marker)
+                end_idx = (
+                    built.user_prompt.find(end_marker, start_idx + len(start_marker))
+                    if start_idx != -1
+                    else -1
+                )
+                if start_idx != -1 and end_idx != -1:
+                    diff_text = built.user_prompt[start_idx + len(start_marker) : end_idx]
+                    cur_diff_chars = len(diff_text)
+                    avg_bpc = max(
+                        1.0,
+                        len(diff_text.encode("utf-8")) / max(1, cur_diff_chars),
                     )
-                    prompt_body = _build_prompt_body(built)
+                else:
+                    cur_diff_chars = min(built.original_diff_chars, active_diff_limit)
+                    avg_bpc = 1.0
+
+                char_excess = max(0, recalc_chars - output_max_chars)
+                byte_excess = max(0, recalc_bytes - output_max_bytes)
+                target_chars = (
+                    cur_diff_chars - char_excess - 128 if char_excess > 0 else cur_diff_chars
+                )
+                target_by_bytes = (
+                    cur_diff_chars - int(byte_excess / avg_bpc) - 256
+                    if byte_excess > 0
+                    else cur_diff_chars
+                )
+                shrunk = max(1, min(target_chars, target_by_bytes))
+                if shrunk >= active_diff_limit:
+                    if active_diff_limit <= 1:
+                        break
+                    shrunk = max(1, active_diff_limit // 2)
+
+                built = build_adversarial_review_prompt(
+                    replace(request, max_diff_chars=shrunk),
+                    nonce=built.nonce,
+                    secrets_to_redact=minted_tokens,
+                    delivery_mode="mcp_tool",
+                )
+                active_diff_limit = shrunk
+                prompt_body = _build_prompt_body(built)
 
         return _format_bounded_pending_output(
             header_lines=initial_headers,
             prompt_body=prompt_body,
             footer_line=f"Next step: {next_step}",
             secrets=minted_tokens,
-            max_chars=MAX_REVIEW_FETCH_OUTPUT_CHARS,
+            max_chars=output_max_chars,
+            max_bytes=output_max_bytes,
             closing_tag=closing_tag,
         )
     except GitHubAuthError as exc:
