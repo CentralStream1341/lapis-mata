@@ -2,9 +2,12 @@
 #
 # Rules:
 # - Wildcards (*, ?, [) are forbidden in path, code, and test_name.
-# - Every entry MUST include an explicit repo-relative path and a non-empty reason.
+# - Every entry MUST include an explicit repo-relative POSIX path (no leading `/`, `./`, `//`, `\`, or trailing `/`) and a non-empty reason.
 # - Bare `# noqa`, bare `# type: ignore`, bare `# pyright: ignore`, `# noqa: ALL`,
 #   and file-level `# ruff: noqa` / `# flake8: noqa` can NEVER be allowlisted.
+# - Each [[test_changes]] entry MUST specify exactly ONE selector (`test_name`, `deleted_file = true`, or `allow_skip = true`).
+# - [[test_changes]] entries are one-shot per PR: any unmatched/stale [[test_changes]] entry fails CI.
+# - Operational rule: remove consumed [[test_changes]] entries immediately in a dedicated cleanup PR (or the next PR) after merging the PR that required them.
 #
 # Example suppression entry:
 # [[suppressions]]
@@ -17,23 +20,3 @@
 # path = "tests/test_example.py"
 # test_name = "test_obsolete_behavior"
 # reason = "Human-approved test refactor rationale"
-
-[[test_changes]]
-path = "tests/test_review_feedback.py"
-deleted_file = true
-reason = "Human-approved retirement of redundant fetch_pr_review_feedback tool in PR A-3.10; unique pr_common/filtering/deleted-fork coverage migrated to tests/test_pr_timeline.py."
-
-[[test_changes]]
-path = "tests/test_server.py"
-test_name = "test_fetch_pr_review_feedback_wrapper_redacts_unexpected_exceptions"
-reason = "Human-approved retirement of fetch_pr_review_feedback MCP tool wrapper in PR A-3.10 (superseded by list_pr_timeline / fetch_pr_timeline_entry)."
-
-[[test_changes]]
-path = "tests/test_server.py"
-test_name = "test_mcp_cli_stdio_feedback_tool_role_enforcement"
-reason = "Human-approved retirement of fetch_pr_review_feedback MCP tool in PR A-3.10 (superseded by list_pr_timeline / fetch_pr_timeline_entry stdio tests)."
-
-[[test_changes]]
-path = "tests/test_dev_response.py"
-test_name = "test_post_dev_response_does_not_miscount_in_fetch_pr_review_feedback"
-reason = "Human-approved migration in PR A-3.10: renamed to test_post_dev_response_integrates_cleanly_with_pr_timeline verifying list_pr_timeline and fetch_pr_timeline_entry integration."

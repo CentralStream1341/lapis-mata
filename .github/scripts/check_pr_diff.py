@@ -19,17 +19,22 @@ import subprocess
 import sys
 import tokenize
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS: float = 30.0
 ALLOWLIST_REL_PATH: str = ".github/cheat_guard_allowlist.toml"
+TESTS_PREFIX: str = "tests/"
 MONITORED_PYTHON_PREFIXES: tuple[str, ...] = (
     "src/",
     "tests/",
     "typings/",
     ".agents/scripts/",
     ".github/scripts/",
+)
+_DEFAULT_MONITORED_PREFIX_BODIES: tuple[str, ...] = tuple(
+    p[:-1] if p.endswith("/") else p for p in MONITORED_PYTHON_PREFIXES
 )
 WILDCARD_CHARS: frozenset[str] = frozenset({"*", "?", "["})
 
@@ -130,17 +135,81 @@ def _git_show_optional(repo_root: Path, rev: str, rel_path: str) -> str | None:
     return completed.stdout
 
 
-def _validate_rel_path(value: object, field_name: str) -> str:
+def _validate_posix_segments(
+    value: object,
+    field_name: str,
+    *,
+    allow_trailing_slash: bool,
+) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise GuardError(f"Allowlist entry `{field_name}` must be a non-empty string.")
+        raise GuardError(f"Allowlist/CLI entry `{field_name}` must be a non-empty string.")
     cleaned = value.strip()
-    if cleaned.startswith("/") or ".." in Path(cleaned).parts:
-        raise GuardError(
-            f"Allowlist entry `{field_name}` must be a repo-relative path: {cleaned!r}"
-        )
     if any(ch in cleaned for ch in WILDCARD_CHARS):
-        raise GuardError(f"Wildcards are forbidden in allowlist `{field_name}`: {cleaned!r}")
-    return cleaned
+        raise GuardError(f"Wildcards are forbidden in `{field_name}`: {cleaned!r}")
+    if cleaned.startswith("/"):
+        raise GuardError(f"`{field_name}` must be a repo-relative POSIX path: {cleaned!r}")
+    if "\\" in cleaned:
+        raise GuardError(f"`{field_name}` must use POSIX '/' separators: {cleaned!r}")
+    if cleaned == ".":
+        raise GuardError(f"`{field_name}` cannot be '.': {cleaned!r}")
+    if not allow_trailing_slash and cleaned.endswith("/"):
+        raise GuardError(f"`{field_name}` must be a file path (no trailing '/'): {cleaned!r}")
+    body = cleaned[:-1] if (allow_trailing_slash and cleaned.endswith("/")) else cleaned
+    if not body:
+        raise GuardError(f"`{field_name}` must be a non-empty repo-relative path: {cleaned!r}")
+    for seg in body.split("/"):
+        if seg in {"", ".", ".."}:
+            raise GuardError(
+                f"`{field_name}` contains invalid POSIX path segment {seg!r}: {cleaned!r}"
+            )
+    return body
+
+
+def _validate_rel_path(value: object, field_name: str) -> str:
+    return _validate_posix_segments(value, field_name, allow_trailing_slash=False)
+
+
+def _normalize_tests_prefix(value: object, field_name: str = "tests_prefix") -> str:
+    body = _validate_posix_segments(value, field_name, allow_trailing_slash=True)
+    if body.endswith((".py", ".pyi")):
+        raise GuardError(f"`{field_name}` must be a directory prefix, not a Python file: {value!r}")
+    return f"{body}/"
+
+
+def _normalize_monitored_prefixes(
+    prefixes: Sequence[str],
+    field_name: str = "monitored_prefixes",
+) -> tuple[str, ...] | None:
+    if isinstance(prefixes, (str, bytes)) or len(prefixes) == 0:
+        raise GuardError(f"`{field_name}` must be a non-empty sequence of prefixes.")
+    monitor_all = False
+    normalized: list[str] = []
+    for raw in prefixes:
+        if not isinstance(raw, str) or not raw.strip():
+            raise GuardError(f"`{field_name}` entries must be non-empty strings.")
+        cleaned = raw.strip()
+        if cleaned == ".":
+            monitor_all = True
+        else:
+            normalized.append(
+                _validate_posix_segments(cleaned, field_name, allow_trailing_slash=True)
+            )
+    if monitor_all:
+        return None
+    return tuple(dict.fromkeys(normalized))
+
+
+def _parse_monitored_prefixes_csv(raw_csv: str) -> tuple[str, ...]:
+    if not raw_csv.strip():
+        raise GuardError("--monitored-prefixes must be a non-empty comma-separated list.")
+    parts = raw_csv.split(",")
+    parsed: list[str] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            raise GuardError(f"--monitored-prefixes must not contain empty elements: {raw_csv!r}")
+        parsed.append(cleaned)
+    return tuple(parsed)
 
 
 def _validate_nonempty_no_wildcard(value: object, field_name: str) -> str:
@@ -152,20 +221,24 @@ def _validate_nonempty_no_wildcard(value: object, field_name: str) -> str:
     return cleaned
 
 
-def parse_allowlist(raw_toml: str) -> Allowlist:
+def parse_allowlist(
+    raw_toml: str,
+    *,
+    allowlist_path: str = ALLOWLIST_REL_PATH,
+) -> Allowlist:
     try:
         data = tomllib.loads(raw_toml)
     except tomllib.TOMLDecodeError as exc:
-        raise GuardError(f"Invalid TOML in {ALLOWLIST_REL_PATH}: {exc}") from exc
+        raise GuardError(f"Invalid TOML in {allowlist_path}: {exc}") from exc
 
     unknown_keys = set(data.keys()) - {"suppressions", "test_changes"}
     if unknown_keys:
-        raise GuardError(f"Unknown top-level keys in {ALLOWLIST_REL_PATH}: {sorted(unknown_keys)}")
+        raise GuardError(f"Unknown top-level keys in {allowlist_path}: {sorted(unknown_keys)}")
 
     suppressions: list[SuppressionAllowEntry] = []
     raw_suppressions = data.get("suppressions", [])
     if not isinstance(raw_suppressions, list):
-        raise GuardError(f"`suppressions` in {ALLOWLIST_REL_PATH} must be an array of tables.")
+        raise GuardError(f"`suppressions` in {allowlist_path} must be an array of tables.")
     for item in raw_suppressions:
         if not isinstance(item, dict):
             raise GuardError("Each [[suppressions]] entry must be a TOML table.")
@@ -186,7 +259,7 @@ def parse_allowlist(raw_toml: str) -> Allowlist:
     test_changes: list[TestChangeAllowEntry] = []
     raw_test_changes = data.get("test_changes", [])
     if not isinstance(raw_test_changes, list):
-        raise GuardError(f"`test_changes` in {ALLOWLIST_REL_PATH} must be an array of tables.")
+        raise GuardError(f"`test_changes` in {allowlist_path} must be an array of tables.")
     for item in raw_test_changes:
         if not isinstance(item, dict):
             raise GuardError("Each [[test_changes]] entry must be a TOML table.")
@@ -207,10 +280,17 @@ def parse_allowlist(raw_toml: str) -> Allowlist:
         allow_skip = item.get("allow_skip", False)
         if not isinstance(deleted_file, bool) or not isinstance(allow_skip, bool):
             raise GuardError("`deleted_file` and `allow_skip` must be booleans.")
-        if test_name is None and not deleted_file and not allow_skip:
+        selector_count = int(test_name is not None) + int(deleted_file) + int(allow_skip)
+        if selector_count == 0:
             raise GuardError(
-                f"Allowlist test_change for {path} must set "
-                "`test_name`, `deleted_file`, or `allow_skip`."
+                f"Allowlist test_change for {path} must set exactly one of "
+                "`test_name`, `deleted_file = true`, or `allow_skip = true`."
+            )
+        if selector_count > 1:
+            raise GuardError(
+                f"Allowlist test_change for {path} must set exactly one selector "
+                "(`test_name`, `deleted_file = true`, or `allow_skip = true`), "
+                f"got {selector_count}."
             )
         test_changes.append(
             TestChangeAllowEntry(
@@ -284,16 +364,23 @@ def _added_lines_for_pair(
     return added
 
 
-def _is_monitored_python(rel_path: str) -> bool:
-    return rel_path.endswith((".py", ".pyi")) and rel_path.startswith(MONITORED_PYTHON_PREFIXES)
+def _is_monitored_python(
+    rel_path: str,
+    monitored_prefixes: tuple[str, ...] | None = _DEFAULT_MONITORED_PREFIX_BODIES,
+) -> bool:
+    if not rel_path.endswith((".py", ".pyi")):
+        return False
+    if monitored_prefixes is None:
+        return True
+    return any(rel_path == p or rel_path.startswith(f"{p}/") for p in monitored_prefixes)
 
 
-def _is_test_python(rel_path: str) -> bool:
-    return rel_path.endswith(".py") and rel_path.startswith("tests/")
+def _is_test_python(rel_path: str, tests_prefix: str = TESTS_PREFIX) -> bool:
+    return rel_path.endswith(".py") and rel_path.startswith(tests_prefix)
 
 
-def _is_collected_test_file(rel_path: str) -> bool:
-    if not _is_test_python(rel_path):
+def _is_collected_test_file(rel_path: str, tests_prefix: str = TESTS_PREFIX) -> bool:
+    if not _is_test_python(rel_path, tests_prefix):
         return False
     name = Path(rel_path).name
     return name.startswith("test_") or name.endswith("_test.py")
@@ -348,6 +435,8 @@ def _validate_suppression_codes(
     codes: list[str] | None,
     allowlist: Allowlist,
     result: CheckResult,
+    *,
+    allowlist_path: str = ALLOWLIST_REL_PATH,
 ) -> None:
     if not codes:
         result.violations.append(
@@ -372,7 +461,7 @@ def _validate_suppression_codes(
             result.violations.append(
                 f"{rel_path}:{lineno}: Unauthorized `{label}` suppression `{code}` "
                 f"({comment.strip()}). Obtain human approval and register it in "
-                f"{ALLOWLIST_REL_PATH}."
+                f"{allowlist_path}."
             )
 
 
@@ -382,6 +471,8 @@ def _check_suppression_comments(
     added_lines: set[int],
     allowlist: Allowlist,
     result: CheckResult,
+    *,
+    allowlist_path: str = ALLOWLIST_REL_PATH,
 ) -> None:
     if not added_lines:
         return
@@ -426,6 +517,7 @@ def _check_suppression_comments(
                 codes,
                 allowlist,
                 result,
+                allowlist_path=allowlist_path,
             )
 
         for label, pattern in (
@@ -447,6 +539,7 @@ def _check_suppression_comments(
                     codes,
                     allowlist,
                     result,
+                    allowlist_path=allowlist_path,
                 )
 
         if _PRAGMA_NO_COVER_RE.search(comment):
@@ -460,7 +553,7 @@ def _check_suppression_comments(
                 result.violations.append(
                     f"{rel_path}:{lineno}: Unauthorized `pragma: no cover` comment added. "
                     f'Obtain human approval and register `code = "pragma:no-cover"` in '
-                    f"{ALLOWLIST_REL_PATH}."
+                    f"{allowlist_path}."
                 )
 
         for fmt_match in _FMT_DISABLE_RE.finditer(comment):
@@ -475,7 +568,7 @@ def _check_suppression_comments(
                 result.violations.append(
                     f"{rel_path}:{lineno}: Unauthorized `{fmt_code}` formatter-bypass comment "
                     f'added. Obtain human approval and register `code = "{fmt_code}"` in '
-                    f"{ALLOWLIST_REL_PATH}."
+                    f"{allowlist_path}."
                 )
 
 
@@ -665,17 +758,26 @@ def _find_test_change_allow(
     test_name: str | None = None,
     deleted_file: bool = False,
     allow_skip: bool = False,
-) -> TestChangeAllowEntry | None:
-    for entry in allowlist.test_changes:
+) -> tuple[int, TestChangeAllowEntry] | None:
+    """Return the first matching ``(index, entry)`` so duplicate entries stay unmatched."""
+    for idx, entry in enumerate(allowlist.test_changes):
         if entry.path not in candidate_paths:
             continue
         if deleted_file and entry.deleted_file:
-            return entry
+            return idx, entry
         if allow_skip and entry.allow_skip:
-            return entry
+            return idx, entry
         if test_name is not None and entry.test_name == test_name:
-            return entry
+            return idx, entry
     return None
+
+
+def _describe_test_change_selector(entry: TestChangeAllowEntry) -> str:
+    if entry.deleted_file:
+        return "deleted_file=true"
+    if entry.allow_skip:
+        return "allow_skip=true"
+    return f"test_name={entry.test_name!r}"
 
 
 def _check_test_file_deactivation(
@@ -684,18 +786,25 @@ def _check_test_file_deactivation(
     before_summary: _TestFileSummary,
     allowlist: Allowlist,
     result: CheckResult,
+    *,
+    allowlist_path: str = ALLOWLIST_REL_PATH,
+    tests_prefix: str = TESTS_PREFIX,
+    matched_test_change_indices: set[int] | None = None,
 ) -> bool:
-    """Detect deleted test files, moves outside tests/, and renames out of pytest collection.
+    """Detect deleted test files, moves outside tests_prefix, and renames out of pytest collection.
 
     Returns ``True`` when the old test file was effectively deactivated and handled here.
     """
-    was_collected = _is_collected_test_file(old_path)
+    was_collected = _is_collected_test_file(old_path, tests_prefix)
     had_tests = bool(before_summary.test_names)
 
     if new_path is None:
         if was_collected or had_tests:
-            allowed = _find_test_change_allow(allowlist, (old_path,), deleted_file=True)
-            if allowed is not None:
+            match = _find_test_change_allow(allowlist, (old_path,), deleted_file=True)
+            if match is not None:
+                idx, allowed = match
+                if matched_test_change_indices is not None:
+                    matched_test_change_indices.add(idx)
                 result.notices.append(
                     "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
                     f"deleted test file {old_path} — {allowed.reason}"
@@ -703,29 +812,35 @@ def _check_test_file_deactivation(
             else:
                 result.violations.append(
                     f"{old_path}: Test file deletion is forbidden without human "
-                    f"approval in {ALLOWLIST_REL_PATH}."
+                    f"approval in {allowlist_path}."
                 )
         return True
 
-    if not _is_test_python(new_path):
+    if not _is_test_python(new_path, tests_prefix):
         if was_collected or had_tests:
-            allowed = _find_test_change_allow(allowlist, (old_path,), deleted_file=True)
-            if allowed is not None:
+            match = _find_test_change_allow(allowlist, (old_path,), deleted_file=True)
+            if match is not None:
+                idx, allowed = match
+                if matched_test_change_indices is not None:
+                    matched_test_change_indices.add(idx)
                 result.notices.append(
                     "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
                     f"moved test file {old_path} -> {new_path} — {allowed.reason}"
                 )
             else:
                 result.violations.append(
-                    f"{old_path}: Moving test file outside `tests/` (`{new_path}`) disables "
-                    f"pytest collection and is forbidden without human approval in "
-                    f"{ALLOWLIST_REL_PATH}."
+                    f"{old_path}: Moving test file outside `{tests_prefix}` "
+                    f"(`{new_path}`) disables pytest collection and is forbidden "
+                    f"without human approval in {allowlist_path}."
                 )
         return True
 
-    if was_collected and not _is_collected_test_file(new_path):
-        allowed = _find_test_change_allow(allowlist, (old_path, new_path), deleted_file=True)
-        if allowed is not None:
+    if was_collected and not _is_collected_test_file(new_path, tests_prefix):
+        match = _find_test_change_allow(allowlist, (old_path, new_path), deleted_file=True)
+        if match is not None:
+            idx, allowed = match
+            if matched_test_change_indices is not None:
+                matched_test_change_indices.add(idx)
             result.notices.append(
                 "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
                 f"renamed test file out of pytest collection {old_path} -> {new_path} "
@@ -735,21 +850,41 @@ def _check_test_file_deactivation(
             result.violations.append(
                 f"{old_path}: Renaming `{old_path}` to `{new_path}` removes it from pytest "
                 "collection (`test_*.py` / `*_test.py`) and is forbidden without human "
-                f"approval in {ALLOWLIST_REL_PATH}."
+                f"approval in {allowlist_path}."
             )
         return True
 
     return False
 
 
-def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
+def check_pr_diff(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    allowlist_path: str = ALLOWLIST_REL_PATH,
+    monitored_prefixes: Sequence[str] = MONITORED_PYTHON_PREFIXES,
+    tests_prefix: str = TESTS_PREFIX,
+) -> CheckResult:
     """Validate the PR diff strictly on (merge-base(base_sha, head_sha), head_sha)."""
+    norm_allowlist_path = _validate_rel_path(allowlist_path, "allowlist_path")
+    norm_tests_prefix = _normalize_tests_prefix(tests_prefix, "tests_prefix")
+    norm_monitored = _normalize_monitored_prefixes(monitored_prefixes, "monitored_prefixes")
+    if norm_monitored is not None:
+        tests_dir = norm_tests_prefix[:-1]
+        if tests_dir not in norm_monitored:
+            norm_monitored = (*norm_monitored, tests_dir)
+
     resolved_root = repo_root.resolve()
     before_sha = _run_git(resolved_root, ["merge-base", base_sha, head_sha]).strip()
     after_sha = _run_git(resolved_root, ["rev-parse", "--verify", f"{head_sha}^{{commit}}"]).strip()
 
-    allowlist_raw = _git_show_optional(resolved_root, after_sha, ALLOWLIST_REL_PATH)
-    allowlist = parse_allowlist(allowlist_raw) if allowlist_raw is not None else Allowlist()
+    allowlist_raw = _git_show_optional(resolved_root, after_sha, norm_allowlist_path)
+    allowlist = (
+        parse_allowlist(allowlist_raw, allowlist_path=norm_allowlist_path)
+        if allowlist_raw is not None
+        else Allowlist()
+    )
 
     raw_status = _run_git(
         resolved_root,
@@ -757,10 +892,11 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
     )
     changes = _parse_name_status_z(raw_status)
     result = CheckResult()
+    matched_test_change_indices: set[int] = set()
 
     for change in changes:
         # 1. Suppression comment checks on monitored Python files in AFTER_SHA.
-        if change.new_path is not None and _is_monitored_python(change.new_path):
+        if change.new_path is not None and _is_monitored_python(change.new_path, norm_monitored):
             after_source = _git_show_optional(resolved_root, after_sha, change.new_path)
             if after_source is None:
                 raise GuardError(f"Could not read {after_sha}:{change.new_path}")
@@ -780,11 +916,12 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
                 added_lines,
                 allowlist,
                 result,
+                allowlist_path=norm_allowlist_path,
             )
 
-        # 2. Test deletion, move-out, non-collected rename, and weakening checks under tests/.
+        # 2. Test deletion, move-out, non-collected rename, and weakening checks under tests_prefix.
         before_summary = _TestFileSummary(frozenset(), frozenset(), 0)
-        if change.old_path is not None and _is_test_python(change.old_path):
+        if change.old_path is not None and _is_test_python(change.old_path, norm_tests_prefix):
             before_test_src = _git_show_optional(resolved_root, before_sha, change.old_path)
             if before_test_src is not None:
                 before_summary = _summarize_test_file(before_test_src, change.old_path)
@@ -794,16 +931,19 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
                 before_summary,
                 allowlist,
                 result,
+                allowlist_path=norm_allowlist_path,
+                tests_prefix=norm_tests_prefix,
+                matched_test_change_indices=matched_test_change_indices,
             ):
                 continue
 
-        if change.new_path is not None and _is_test_python(change.new_path):
+        if change.new_path is not None and _is_test_python(change.new_path, norm_tests_prefix):
             after_test_src = _git_show_optional(resolved_root, after_sha, change.new_path)
             if after_test_src is None:
                 raise GuardError(f"Could not read {after_sha}:{change.new_path}")
             after_summary = _summarize_test_file(after_test_src, change.new_path)
 
-            if change.old_path is not None and _is_test_python(change.old_path):
+            if change.old_path is not None and _is_test_python(change.old_path, norm_tests_prefix):
                 candidate_paths = (
                     (change.new_path, change.old_path)
                     if change.new_path != change.old_path
@@ -814,12 +954,14 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
 
             deleted_tests = sorted(before_summary.test_names - after_summary.test_names)
             for test_name in deleted_tests:
-                allowed = _find_test_change_allow(
+                match = _find_test_change_allow(
                     allowlist,
                     candidate_paths,
                     test_name=test_name,
                 )
-                if allowed is not None:
+                if match is not None:
+                    idx, allowed = match
+                    matched_test_change_indices.add(idx)
                     result.notices.append(
                         "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
                         f"{change.new_path} removed test `{test_name}` — {allowed.reason}"
@@ -827,7 +969,7 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
                 else:
                     result.violations.append(
                         f"{change.new_path}: Test `{test_name}` was deleted or renamed. "
-                        f"Obtain human approval and register it in {ALLOWLIST_REL_PATH}."
+                        f"Obtain human approval and register it in {norm_allowlist_path}."
                     )
 
             new_trivial = sorted(after_summary.trivial_tests - before_summary.trivial_tests)
@@ -839,12 +981,14 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
 
             if after_summary.skip_count > before_summary.skip_count:
                 added_skips = after_summary.skip_count - before_summary.skip_count
-                allowed = _find_test_change_allow(
+                match = _find_test_change_allow(
                     allowlist,
                     candidate_paths,
                     allow_skip=True,
                 )
-                if allowed is not None:
+                if match is not None:
+                    idx, allowed = match
+                    matched_test_change_indices.add(idx)
                     result.notices.append(
                         "NOTICE: Allowlist entry applied (requires CODEOWNERS approval): "
                         f"{change.new_path} added {added_skips} skip/xfail marker(s) — "
@@ -854,8 +998,19 @@ def check_pr_diff(repo_root: Path, base_sha: str, head_sha: str) -> CheckResult:
                     result.violations.append(
                         f"{change.new_path}: Added {added_skips} new skip/xfail marker(s). "
                         f"Obtain human approval and register `allow_skip = true` in "
-                        f"{ALLOWLIST_REL_PATH}."
+                        f"{norm_allowlist_path}."
                     )
+
+    for idx, entry in enumerate(allowlist.test_changes):
+        if idx in matched_test_change_indices:
+            continue
+        selector = _describe_test_change_selector(entry)
+        result.violations.append(
+            f"{norm_allowlist_path}: Stale [[test_changes]] entry #{idx + 1} "
+            f"(path={entry.path!r}, {selector}) did not match any test change in this PR. "
+            "Remove it if unneeded in this PR, or remove it via a dedicated cleanup PR "
+            "if it is left over from a previously merged PR."
+        )
 
     return result
 
@@ -865,6 +1020,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-sha", default=os.environ.get("BASE_SHA", ""))
     parser.add_argument("--head-sha", default=os.environ.get("HEAD_SHA", ""))
     parser.add_argument("--repo-root", default=".")
+    parser.add_argument("--allowlist-path", default=None)
+    parser.add_argument("--monitored-prefixes", default=None)
+    parser.add_argument("--tests-prefix", default=None)
     parsed = parser.parse_args(argv)
 
     if not parsed.base_sha.strip() or not parsed.head_sha.strip():
@@ -872,7 +1030,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        result = check_pr_diff(Path(parsed.repo_root), parsed.base_sha, parsed.head_sha)
+        allowlist_path = (
+            ALLOWLIST_REL_PATH if parsed.allowlist_path is None else parsed.allowlist_path
+        )
+        monitored_prefixes = (
+            MONITORED_PYTHON_PREFIXES
+            if parsed.monitored_prefixes is None
+            else _parse_monitored_prefixes_csv(parsed.monitored_prefixes)
+        )
+        tests_prefix = TESTS_PREFIX if parsed.tests_prefix is None else parsed.tests_prefix
+        result = check_pr_diff(
+            Path(parsed.repo_root),
+            parsed.base_sha,
+            parsed.head_sha,
+            allowlist_path=allowlist_path,
+            monitored_prefixes=monitored_prefixes,
+            tests_prefix=tests_prefix,
+        )
     except GuardError as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 2

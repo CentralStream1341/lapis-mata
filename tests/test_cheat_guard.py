@@ -511,3 +511,382 @@ def test_typings_stub_files_are_monitored_for_suppressions(tmp_path: Path) -> No
     assert len(bad_result.violations) == 1
     assert "typings/sample/__init__.pyi" in bad_result.violations[0]
     assert "misc" in bad_result.violations[0]
+
+
+@pytest.mark.parametrize(
+    ("selector_line", "expected_selector"),
+    [
+        ("deleted_file = true", "deleted_file=true"),
+        ('test_name = "test_add"', "test_name='test_add'"),
+        ("allow_skip = true", "allow_skip=true"),
+    ],
+)
+def test_stale_test_changes_fail_while_unused_suppressions_pass(
+    tmp_path: Path,
+    selector_line: str,
+    expected_selector: str,
+) -> None:
+    repo = tmp_path / "stale-entry-repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/stale")
+
+    (repo / ".github").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "cheat_guard_allowlist.toml").write_text(
+        "[[suppressions]]\n"
+        'path = "src/pkg/mod.py"\n'
+        'code = "S602"\n'
+        'reason = "Permanent suppression may remain unused"\n'
+        "\n"
+        "[[test_changes]]\n"
+        'path = "tests/test_mod.py"\n'
+        f"{selector_line}\n"
+        'reason = "Leftover one-shot entry"\n',
+        encoding="utf-8",
+    )
+    head_sha = _commit_all(repo, "allowlist with stale test_change and unused suppression")
+
+    result = guard.check_pr_diff(repo, base_sha, head_sha)
+    assert len(result.violations) == 1
+    msg = result.violations[0]
+    assert ".github/cheat_guard_allowlist.toml" in msg
+    assert "Stale [[test_changes]] entry #1" in msg
+    assert "path='tests/test_mod.py'" in msg
+    assert expected_selector in msg
+    assert "dedicated cleanup PR" in msg
+
+
+def test_duplicate_test_change_entry_and_mixed_violations_do_not_short_circuit(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "duplicate-stale-repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/dup-stale")
+
+    (repo / ".github").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "cheat_guard_allowlist.toml").write_text(
+        "[[test_changes]]\n"
+        'path = "tests/test_mod.py"\n'
+        'test_name = "TestSuite.test_zero"\n'
+        'reason = "First entry matches removal"\n'
+        "\n"
+        "[[test_changes]]\n"
+        'path = "tests/test_mod.py"\n'
+        'test_name = "TestSuite.test_zero"\n'
+        'reason = "Duplicate second entry must be flagged stale"\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b  # noqa: S602\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_mod.py").write_text(
+        "from pkg.mod import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+    head_sha = _commit_all(repo, "duplicate allowlist entry with unauthorized noqa")
+
+    result = guard.check_pr_diff(repo, base_sha, head_sha)
+    assert len(result.violations) == 2
+    assert any("S602" in v for v in result.violations)
+    assert any("entry #2" in v and "TestSuite.test_zero" in v for v in result.violations)
+    assert len(result.notices) == 1
+    assert "First entry matches removal" in result.notices[0]
+
+
+@pytest.mark.parametrize(
+    "selector_block",
+    [
+        "",
+        "deleted_file = false\nallow_skip = false\n",
+        'test_name = "test_add"\ndeleted_file = true\n',
+        'test_name = "test_add"\nallow_skip = true\n',
+        "deleted_file = true\nallow_skip = true\n",
+        'test_name = "test_add"\ndeleted_file = true\nallow_skip = true\n',
+    ],
+)
+def test_test_change_selector_exclusivity_validation(selector_block: str) -> None:
+    raw_toml = (
+        f'[[test_changes]]\npath = "tests/test_mod.py"\n{selector_block}reason = "Selector check"\n'
+    )
+    with pytest.raises(guard.GuardError, match="exactly one"):
+        guard.parse_allowlist(raw_toml)
+
+    valid_toml = (
+        "[[test_changes]]\n"
+        'path = "tests/test_mod.py"\n'
+        'test_name = "test_add"\n'
+        "deleted_file = false\n"
+        "allow_skip = false\n"
+        'reason = "Explicit false booleans are valid"\n'
+    )
+    parsed = guard.parse_allowlist(valid_toml)
+    assert len(parsed.test_changes) == 1
+    assert parsed.test_changes[0].test_name == "test_add"
+
+
+def test_external_repo_cli_options_and_diagnostic_path_interpolation(tmp_path: Path) -> None:
+    # 1. `--monitored-prefixes .` monitors root-level .py files while `--tests-prefix unit_tests/`
+    #    tracks deletions under the custom test directory.
+    root_repo = tmp_path / "ext-root-repo"
+    root_repo.mkdir(parents=True)
+    _git(root_repo, "init", "-b", "main")
+    _git(root_repo, "config", "user.name", "Test User")
+    _git(root_repo, "config", "user.email", "test@example.com")
+    (root_repo / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    (root_repo / "unit_tests").mkdir()
+    (root_repo / "unit_tests" / "test_app.py").write_text(
+        "def test_run() -> None:\n    assert 1 == 1\n",
+        encoding="utf-8",
+    )
+    base_sha = _commit_all(root_repo, "init external repo")
+    _git(root_repo, "checkout", "-b", "feature/ext")
+    (root_repo / "app.py").write_text(
+        "def run() -> int:\n    return 1  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (root_repo / "unit_tests" / "test_app.py").unlink()
+    head_sha = _commit_all(root_repo, "root noqa and unit_tests deletion")
+
+    proc_root = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(root_repo),
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            "--monitored-prefixes",
+            ".",
+            "--tests-prefix",
+            "unit_tests/",
+        ],
+        cwd=root_repo,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc_root.returncode == 1
+    assert "app.py:2:" in proc_root.stderr
+    assert "F401" in proc_root.stderr
+    assert "unit_tests/test_app.py: Test file deletion" in proc_root.stderr
+
+    # 2. `--monitored-prefixes src/` + `--tests-prefix unit_tests` (no trailing slash) auto-includes
+    #    `unit_tests/` without matching `unit_tests_extra/`, and interpolates custom paths.
+    boundary_repo = tmp_path / "ext-boundary-repo"
+    boundary_repo.mkdir(parents=True)
+    _git(boundary_repo, "init", "-b", "main")
+    _git(boundary_repo, "config", "user.name", "Test User")
+    _git(boundary_repo, "config", "user.email", "test@example.com")
+    (boundary_repo / "src").mkdir()
+    (boundary_repo / "src" / "core.py").write_text("X = 1\n", encoding="utf-8")
+    (boundary_repo / "unit_tests").mkdir()
+    (boundary_repo / "unit_tests" / "test_core.py").write_text(
+        "def test_x() -> None:\n    assert 1 == 1\n    assert 2 == 2\n    assert 3 == 3\n",
+        encoding="utf-8",
+    )
+    (boundary_repo / "unit_tests_extra").mkdir()
+    (boundary_repo / "unit_tests_extra" / "test_helper.py").write_text(
+        "def test_extra() -> None:\n    assert 2 == 2\n",
+        encoding="utf-8",
+    )
+    b_base = _commit_all(boundary_repo, "init boundary repo")
+    _git(boundary_repo, "checkout", "-b", "feature/boundary")
+
+    (boundary_repo / "unit_tests_extra" / "test_helper.py").unlink()
+    (boundary_repo / "unit_tests_extra" / "other.py").write_text(
+        "Y = 2  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (boundary_repo / "misc").mkdir()
+    _git(
+        boundary_repo,
+        "mv",
+        "unit_tests/test_core.py",
+        "misc/test_core.py",
+    )
+    b_head = _commit_all(boundary_repo, "move unit_tests file and edit unit_tests_extra")
+
+    # First check moving out of `unit_tests/` reports custom allowlist + custom tests_prefix.
+    proc_move = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(boundary_repo),
+            "--base-sha",
+            b_base,
+            "--head-sha",
+            b_head,
+            "--allowlist-path",
+            "config/allowlist.toml",
+            "--monitored-prefixes",
+            "src/",
+            "--tests-prefix",
+            "unit_tests",
+        ],
+        cwd=boundary_repo,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc_move.returncode == 1
+    assert "outside `unit_tests/`" in proc_move.stderr
+    assert "config/allowlist.toml" in proc_move.stderr
+    assert "unit_tests_extra" not in proc_move.stderr
+
+    # Restore file in unit_tests/ (with F401 suppression), verify diagnostic, then allowlist it.
+    _git(boundary_repo, "mv", "misc/test_core.py", "unit_tests/test_core.py")
+    (boundary_repo / "unit_tests" / "test_core.py").write_text(
+        "def test_x() -> None:\n"
+        "    assert 1 == 1  # noqa: F401\n"
+        "    assert 2 == 2\n"
+        "    assert 3 == 3\n",
+        encoding="utf-8",
+    )
+    b_noqa_head = _commit_all(boundary_repo, "keep under unit_tests with noqa")
+    proc_noqa = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(boundary_repo),
+            "--base-sha",
+            b_base,
+            "--head-sha",
+            b_noqa_head,
+            "--allowlist-path",
+            "config/allowlist.toml",
+            "--monitored-prefixes",
+            "src/",
+            "--tests-prefix",
+            "unit_tests",
+        ],
+        cwd=boundary_repo,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc_noqa.returncode == 1
+    assert "unit_tests/test_core.py:2:" in proc_noqa.stderr
+    assert "config/allowlist.toml" in proc_noqa.stderr
+    assert "unit_tests_extra" not in proc_noqa.stderr
+
+    (boundary_repo / "config").mkdir(parents=True, exist_ok=True)
+    (boundary_repo / "config" / "allowlist.toml").write_text(
+        "[[suppressions]]\n"
+        'path = "unit_tests/test_core.py"\n'
+        'code = "F401"\n'
+        'reason = "Approved test exception"\n',
+        encoding="utf-8",
+    )
+    b_ok_head = _commit_all(boundary_repo, "approve custom allowlist path")
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(boundary_repo),
+            "--base-sha",
+            b_base,
+            "--head-sha",
+            b_ok_head,
+            "--allowlist-path",
+            "config/allowlist.toml",
+            "--monitored-prefixes",
+            "src/",
+            "--tests-prefix",
+            "unit_tests",
+        ],
+        cwd=boundary_repo,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc_ok.returncode == 0
+    assert "PASSED" in proc_ok.stdout
+
+
+@pytest.mark.parametrize(
+    ("flag", "bad_value"),
+    [
+        ("--monitored-prefixes", ""),
+        ("--monitored-prefixes", "./src/"),
+        ("--monitored-prefixes", "src/,"),
+        ("--monitored-prefixes", ",src/"),
+        ("--monitored-prefixes", ".,../bad"),
+        ("--monitored-prefixes", "src//pkg"),
+        ("--monitored-prefixes", "src//"),
+        ("--monitored-prefixes", "src\\pkg"),
+        ("--monitored-prefixes", "src/*"),
+        ("--tests-prefix", ""),
+        ("--tests-prefix", "."),
+        ("--tests-prefix", "./tests/"),
+        ("--tests-prefix", "tests//"),
+        ("--tests-prefix", "tests/test_mod.py"),
+        ("--allowlist-path", ""),
+        ("--allowlist-path", "."),
+        ("--allowlist-path", ".github/"),
+        ("--allowlist-path", "./.github/cheat_guard_allowlist.toml"),
+    ],
+)
+def test_invalid_cli_and_allowlist_paths_fail_closed(
+    tmp_path: Path,
+    flag: str,
+    bad_value: str,
+) -> None:
+    repo = tmp_path / "invalid-paths-repo"
+    base_sha = _init_repo(repo)
+    _git(repo, "checkout", "-b", "feature/invalid-cli")
+    (repo / "src" / "pkg" / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\nVALUE = 1\n",
+        encoding="utf-8",
+    )
+    head_sha = _commit_all(repo, "clean change")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(repo),
+            "--base-sha",
+            base_sha,
+            "--head-sha",
+            head_sha,
+            flag,
+            bad_value,
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "ERROR:" in proc.stderr
+
+
+def test_invalid_python_api_prefixes_and_allowlist_toml_paths_raise_guard_error(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "invalid-api-repo"
+    base_sha = _init_repo(repo)
+    head_sha = base_sha
+
+    with pytest.raises(guard.GuardError, match="non-empty sequence"):
+        guard.check_pr_diff(repo, base_sha, head_sha, monitored_prefixes=())
+
+    for bad_toml_path in ("./src/pkg/mod.py", "src/pkg/", "src//pkg.py", "src\\pkg.py"):
+        with pytest.raises(guard.GuardError):
+            guard.parse_allowlist(
+                "[[suppressions]]\n"
+                f'path = "{bad_toml_path}"\n'
+                'code = "S602"\n'
+                'reason = "Invalid path must fail"\n'
+            )
