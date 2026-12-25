@@ -22,3 +22,4 @@
 /tests/test_dev_response.py               @CentralStream1341
 /tests/test_pr_timeline.py                @CentralStream1341
 /tests/test_reviewer_skill.py             @CentralStream1341
+/tests/test_reusable_ci_workflows.py      @CentralStream1341

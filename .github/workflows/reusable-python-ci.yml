@@ -1,0 +1,81 @@
+name: Reusable Python Quality Gate
+
+# Runs the repository's single deterministic check entrypoint (`uv run --no-sync poe check`).
+# Intentionally exposes no arbitrary command or check-profile input.
+
+on:
+  workflow_call:
+    inputs:
+      python_version:
+        description: "Python 3.x version used for uv sync and poe check"
+        required: false
+        type: string
+        default: "3.14"
+      enable_uv_cache:
+        description: "Enable uv cache in setup-uv"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  python-ci:
+    name: python-ci
+    concurrency:
+      group: >-
+        lapis-mata-python-ci-${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.python_version }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ inputs.python_version }}
+        run: |
+          set -euo pipefail
+          if [[ "$PYTHON_VERSION" == *$'\n'* || "$PYTHON_VERSION" == *$'\r'* ]]; then
+            echo "ERROR: python_version must not contain newline characters." >&2
+            exit 2
+          fi
+          py_re='^3\.[0-9]+(\.[0-9]+)?$'
+          if [[ ! "$PYTHON_VERSION" =~ $py_re ]]; then
+            echo "ERROR: python_version must be a valid Python 3.x version: '${PYTHON_VERSION}'." >&2
+            exit 2
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: ${{ inputs.enable_uv_cache }}
+
+      - name: Set up Python
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ inputs.python_version }}
+        run: |
+          set -euo pipefail
+          uv python install "$PYTHON_VERSION"
+
+      - name: Sync dependencies
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ inputs.python_version }}
+        run: |
+          set -euo pipefail
+          uv sync --locked --python "$PYTHON_VERSION"
+
+      - name: Run quality gate
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ inputs.python_version }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync --python "$PYTHON_VERSION" poe check

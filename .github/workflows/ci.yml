@@ -15,36 +15,53 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  python-ci:
+    uses: ./.github/workflows/reusable-python-ci.yml
+
+  cheat-guard:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/reusable-cheat-guard.yml
+    with:
+      core_ref: ${{ github.event.pull_request.base.sha }}
+
   ci:
     name: ci
+    needs: [python-ci, cheat-guard]
+    if: always()
+    permissions: {}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-
-      - name: Set up Python 3.14
-        run: uv python install 3.14
-
-      - name: Sync dependencies
-        run: uv sync --locked
-
-      - name: Run quality gate
-        run: uv run poe check
-
-      - name: Run PR cheat-diff guard
-        if: github.event_name == 'pull_request'
+      - name: Enforce required CI gate
+        shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: uv run python .github/scripts/check_pr_diff.py
+          EVENT_NAME: ${{ github.event_name }}
+          PYTHON_CI_RESULT: ${{ needs.python-ci.result }}
+          CHEAT_GUARD_RESULT: ${{ needs.cheat-guard.result }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request)
+              if [[ "$PYTHON_CI_RESULT" == "success" && "$CHEAT_GUARD_RESULT" == "success" ]]; then
+                echo "CI gate PASSED (pull_request: python-ci=success, cheat-guard=success)."
+                exit 0
+              fi
+              echo "ERROR: CI gate FAILED (pull_request: python-ci=${PYTHON_CI_RESULT}, cheat-guard=${CHEAT_GUARD_RESULT})." >&2
+              exit 1
+              ;;
+            push)
+              if [[ "$PYTHON_CI_RESULT" == "success" && "$CHEAT_GUARD_RESULT" == "skipped" ]]; then
+                echo "CI gate PASSED (push: python-ci=success, cheat-guard=skipped)."
+                exit 0
+              fi
+              echo "ERROR: CI gate FAILED (push: python-ci=${PYTHON_CI_RESULT}, cheat-guard=${CHEAT_GUARD_RESULT})." >&2
+              exit 1
+              ;;
+            *)
+              echo "ERROR: CI gate FAILED: unsupported event '${EVENT_NAME}'." >&2
+              exit 1
+              ;;
+          esac

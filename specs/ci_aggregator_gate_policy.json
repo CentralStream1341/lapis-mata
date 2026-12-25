@@ -1,0 +1,73 @@
+{
+  "name": "ci_aggregator_gate_policy",
+  "description": "Final ci status check gate combining python-ci and cheat-guard reusable jobs (Phase 4 Track B / PR B-2)",
+  "match_policy": "exclusive",
+  "variables": {
+    "event_name": {
+      "type": "enum",
+      "values": ["pull_request", "push"]
+    },
+    "python_ci_result": {
+      "type": "enum",
+      "values": ["success", "failure", "cancelled", "skipped"]
+    },
+    "cheat_guard_result": {
+      "type": "enum",
+      "values": ["success", "failure", "cancelled", "skipped"]
+    }
+  },
+  "rules": [
+    {
+      "id": "pr_both_success",
+      "when": {
+        "event_name": { "eq": "pull_request" },
+        "python_ci_result": { "eq": "success" },
+        "cheat_guard_result": { "eq": "success" }
+      },
+      "then": { "ci_exit": "pass" }
+    },
+    {
+      "id": "pr_python_ci_not_success",
+      "when": {
+        "event_name": { "eq": "pull_request" },
+        "python_ci_result": { "in": ["failure", "cancelled", "skipped"] }
+      },
+      "then": { "ci_exit": "fail" }
+    },
+    {
+      "id": "pr_cheat_guard_not_success",
+      "when": {
+        "event_name": { "eq": "pull_request" },
+        "python_ci_result": { "eq": "success" },
+        "cheat_guard_result": { "in": ["failure", "cancelled", "skipped"] }
+      },
+      "then": { "ci_exit": "fail" }
+    },
+    {
+      "id": "push_python_success_guard_skipped",
+      "when": {
+        "event_name": { "eq": "push" },
+        "python_ci_result": { "eq": "success" },
+        "cheat_guard_result": { "eq": "skipped" }
+      },
+      "then": { "ci_exit": "pass" }
+    },
+    {
+      "id": "push_python_not_success",
+      "when": {
+        "event_name": { "eq": "push" },
+        "python_ci_result": { "in": ["failure", "cancelled", "skipped"] }
+      },
+      "then": { "ci_exit": "fail" }
+    },
+    {
+      "id": "push_unexpected_guard_state",
+      "when": {
+        "event_name": { "eq": "push" },
+        "python_ci_result": { "eq": "success" },
+        "cheat_guard_result": { "in": ["success", "failure", "cancelled"] }
+      },
+      "then": { "ci_exit": "fail" }
+    }
+  ]
+}

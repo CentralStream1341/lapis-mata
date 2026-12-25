@@ -1,0 +1,159 @@
+name: Reusable PR Cheat-Diff Guard
+
+# Security boundary notes:
+# - Runs only pinned LapisMata Core code against target PR Git objects (read-only data).
+# - Never runs target repository code, pyproject.toml, dependency sync, or tests.
+# - `core_repository` is assumed to be a Public repository (read-only GITHUB_TOKEN, no secrets).
+# - `core_ref` must point to a pinned commit SHA or SemVer tag that includes PR B-1 CLI flags.
+
+on:
+  workflow_call:
+    inputs:
+      core_ref:
+        description: >-
+          Pinned 40-char commit SHA or SemVer tag (`vX.Y.Z`) of LapisMata Core to execute
+          (required; floating branches are rejected).
+        required: true
+        type: string
+      core_repository:
+        description: "Public LapisMata Core repository (`owner/repo`) hosting check_pr_diff.py"
+        required: false
+        type: string
+        default: "CentralStream1341/lapis-mata"
+      allowlist_path:
+        description: "Repo-relative POSIX path to the cheat-guard allowlist TOML file"
+        required: false
+        type: string
+        default: ".github/cheat_guard_allowlist.toml"
+      monitored_prefixes:
+        description: "Comma-separated repo-relative POSIX prefixes monitored for suppressions"
+        required: false
+        type: string
+        default: "src/,tests/,typings/,.agents/scripts/,.github/scripts/"
+      tests_prefix:
+        description: "Repo-relative POSIX directory prefix containing tests"
+        required: false
+        type: string
+        default: "tests/"
+      python_version:
+        description: "Python version (3.11+ required for stdlib tomllib) used to run Core guard"
+        required: false
+        type: string
+        default: "3.14"
+
+permissions:
+  contents: read
+
+jobs:
+  cheat-guard:
+    name: cheat-guard
+    if: github.event_name == 'pull_request'
+    concurrency:
+      group: >-
+        lapis-mata-cheat-guard-${{ github.repository }}-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate pinned core_ref and inputs
+        id: validate
+        shell: bash
+        env:
+          CORE_REF: ${{ inputs.core_ref }}
+          CORE_REPOSITORY: ${{ inputs.core_repository }}
+          PYTHON_VERSION: ${{ inputs.python_version }}
+        run: |
+          set -euo pipefail
+
+          reject_newlines() {
+            local label="$1"
+            local val="$2"
+            if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+              echo "ERROR: ${label} must not contain newline characters." >&2
+              exit 2
+            fi
+          }
+
+          reject_newlines "core_ref" "$CORE_REF"
+          reject_newlines "core_repository" "$CORE_REPOSITORY"
+          reject_newlines "python_version" "$PYTHON_VERSION"
+
+          sha_re='^[0-9a-fA-F]{40}$'
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$CORE_REF" =~ $sha_re ]]; then
+            CHECKOUT_REF="$CORE_REF"
+          elif [[ "$CORE_REF" =~ $tag_re ]]; then
+            CHECKOUT_REF="refs/tags/${CORE_REF}"
+          else
+            echo "ERROR: core_ref must be a 40-char hex SHA or strict SemVer tag (vX.Y.Z): '${CORE_REF}'." >&2
+            exit 2
+          fi
+
+          if [[ "$CORE_REPOSITORY" != */* ]]; then
+            echo "ERROR: core_repository must match owner/repo: '${CORE_REPOSITORY}'." >&2
+            exit 2
+          fi
+          OWNER="${CORE_REPOSITORY%%/*}"
+          REPO="${CORE_REPOSITORY#*/}"
+          if [[ "$REPO" == */* ]]; then
+            echo "ERROR: core_repository must contain exactly one '/': '${CORE_REPOSITORY}'." >&2
+            exit 2
+          fi
+
+          owner_re='^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$'
+          repo_re='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$'
+          if [[ ! "$OWNER" =~ $owner_re ]]; then
+            echo "ERROR: Invalid core_repository owner: '${OWNER}'." >&2
+            exit 2
+          fi
+          if [[ ! "$REPO" =~ $repo_re || "$REPO" == "." || "$REPO" == ".." || "$REPO" == *.git ]]; then
+            echo "ERROR: Invalid core_repository name: '${REPO}'." >&2
+            exit 2
+          fi
+
+          py_re='^3\.(1[1-9]|[2-9][0-9])(\.[0-9]+)?$'
+          if [[ ! "$PYTHON_VERSION" =~ $py_re ]]; then
+            echo "ERROR: python_version must be 3.11 or newer (e.g. 3.14): '${PYTHON_VERSION}'." >&2
+            exit 2
+          fi
+
+          printf 'checkout_ref=%s\n' "$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout target PR repository (read-only data)
+        uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout trusted LapisMata Core at pinned core_ref
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repository }}
+          ref: ${{ steps.validate.outputs.checkout_ref }}
+          path: lapis-mata-core
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Set up Python and run PR cheat-diff guard
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PYTHON_VERSION: ${{ inputs.python_version }}
+          GUARD_ALLOWLIST_PATH: ${{ inputs.allowlist_path }}
+          GUARD_MONITORED_PREFIXES: ${{ inputs.monitored_prefixes }}
+          GUARD_TESTS_PREFIX: ${{ inputs.tests_prefix }}
+        run: |
+          set -euo pipefail
+          UV_NO_CONFIG=1 uv python install "$PYTHON_VERSION"
+          PY_BIN="$(UV_NO_CONFIG=1 uv python find --no-project "$PYTHON_VERSION")"
+          "$PY_BIN" "$GITHUB_WORKSPACE/lapis-mata-core/.github/scripts/check_pr_diff.py" \
+            --repo-root="$GITHUB_WORKSPACE/target-repo" \
+            --allowlist-path="$GUARD_ALLOWLIST_PATH" \
+            --monitored-prefixes="$GUARD_MONITORED_PREFIXES" \
+            --tests-prefix="$GUARD_TESTS_PREFIX"
